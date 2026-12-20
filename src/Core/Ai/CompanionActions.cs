@@ -133,19 +133,19 @@ public sealed class ObservationTimer
 {
     double elapsed, cooldown;
     public void Reset() => elapsed = 0;
-    public bool Due(double dt, int minutes, bool paused)
+    public bool Due(double dt, int minutes, bool paused, float chattiness = 1)
     {
         if (minutes <= 0) { Reset(); return false; }
-        if (paused) return false;
-        elapsed += dt;
+        if (paused || chattiness <= 0) return false;
+        elapsed += dt * chattiness;
         if (elapsed < minutes * 60) return false;
         Reset();
         return true;
     }
-    public bool TryReaction(double now)
+    public bool TryReaction(double now, float chattiness = 1)
     {
-        if (now < cooldown) return false;
-        cooldown = now + 120;
+        if (chattiness <= 0 || now < cooldown) return false;
+        cooldown = now + 120 / Math.Min(1, chattiness);
         return true;
     }
 }

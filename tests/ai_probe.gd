@@ -36,6 +36,25 @@ func run():
         quit(1)
         return
     render(settings,"main")
+    button(settings,"行为权重").pressed.emit()
+    var compile_button = button(settings,"根据人设生成行为权重")
+    compile_button.pressed.emit()
+    var weights = settings.find_children("*","HSlider",true,false).filter(func(s): return s.is_visible_in_tree())
+    if weights.size() != 6 or compile_button.disabled:
+        quit(1)
+        return
+    weights[0].value = 1.75
+    button(settings,"相处记忆").pressed.emit()
+    var note = settings.find_children("*","LineEdit",true,false).filter(func(f): return "手写小纸条" in f.placeholder_text)[0]
+    note.text = "喜欢茉莉茶"
+    button(settings,"新增纸条").pressed.emit()
+    button(settings,"重置相处记录").pressed.emit()
+    await create_timer(.2).timeout
+    render(settings,"journal")
+    if button(settings,"喜欢茉莉茶") == null or weights[0].value != 1.75:
+        quit(1)
+        return
+    button(settings,"连接与对话").pressed.emit()
     for field in settings.find_children("*","LineEdit",true,false):
         if field.secret: field.text = "dummy"
         if field.placeholder_text == "https://api.example.com":
@@ -47,6 +66,18 @@ func run():
     button(settings,"龙娘人设").pressed.emit()
     await create_timer(.3).timeout
     render(settings,"role")
+    button(settings,"行为权重").pressed.emit()
+    compile_button.pressed.emit()
+    await create_timer(.4).timeout
+    render(settings,"weights")
+    if not is_equal_approx(weights[2].value, 1.6) or weights[0].value != 1.0:
+        quit(1)
+        return
+    compile_button.pressed.emit()
+    await create_timer(.4).timeout
+    if compile_button.disabled or not is_equal_approx(weights[2].value, 1.6):
+        quit(1)
+        return
     button(settings,"感知与声音").pressed.emit()
     await create_timer(.3).timeout
     render(settings,"voice")
@@ -102,6 +133,20 @@ func run():
     windows[4].hide()
     companion.id_pressed.emit(40)
     await create_timer(.4).timeout
+    button(settings,"相处记忆").pressed.emit()
+    if not settings.find_children("*","Label",true,false).any(func(label):return "聊天 1" in label.text):
+        quit(1)
+        return
+    button(settings,"删除选中").pressed.emit()
+    if button(settings,"喜欢茉莉茶") != null:
+        quit(1)
+        return
+    note.text = "手动新增"
+    button(settings,"新增纸条").pressed.emit()
+    button(settings,"清空小纸条").pressed.emit()
+    if button(settings,"手动新增") != null or not settings.find_children("*","Label",true,false).any(func(label):return "聊天 1" in label.text):
+        quit(1)
+        return
     button(settings,"感知与声音").pressed.emit()
     button(settings,"立即观察发言一次").pressed.emit()
     await create_timer(1.2).timeout

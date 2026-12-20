@@ -25,6 +25,7 @@ public partial class Main
     double thoughtBudget, manualUntil, nextSave, focusUntil, autoPeekUntil, playDeadline;
     nint focused;
     bool mouseTransparent, automaticPlay, testTug;
+    double autoPounceUntil;
     (BaseState State, OverrideState Physics)? lastPose;
 
     static bool DisplaysChanged(DesktopSnapshot a, DesktopSnapshot b) =>
@@ -124,6 +125,10 @@ public partial class Main
             case Intent.Stand: body.Choose(Travel.Stand); break;
             case Intent.Rest: body.Choose(Travel.Sit); break;
             case Intent.Taskbar: if (!body.GoTo(body.Center, true)) return false; break;
+            case Intent.Pounce:
+                if (!body.ChasePointer(cursor, desktopCenter.Y - animation.Head.Y)) return false;
+                autoPounceUntil = Time.GetTicksUsec() / 1e6 + 6;
+                break;
             case Intent.Explore:
             case Intent.Climb:
                 bool climb = intent == Intent.Climb;
@@ -216,7 +221,12 @@ public partial class Main
             }
             else if (body.Game is Intent.Latch or Intent.Tug) body.TrackPlay(cursor);
         }
-        if (body.Reaching && tray.MischiefEnabled && tray.InteractionEnabled &&
+        // Autonomous pounces only reach for the pointer. Never convert one to a physical tug.
+        if (body.Pounce == PouncePhase.None) autoPounceUntil = 0;
+        if (autoPounceUntil > 0 && body.Pounce == PouncePhase.Tracking &&
+            (now >= autoPounceUntil || !tray.Autonomous || !tray.MischiefEnabled || !tray.InteractionEnabled || input.Cancel))
+            body.Choose(Travel.Stand);
+        if (autoPounceUntil == 0 && body.Reaching && tray.MischiefEnabled && tray.InteractionEnabled &&
             !input.Cancel && !touch.Pressed && !runtimeProbe && body.TryCatchPointer(cursor,
                 animation.Fingertips.Left, animation.Fingertips.Right, Random.Shared.NextSingle()))
         {
@@ -243,11 +253,13 @@ public partial class Main
             bool near = fromHead.Length() < body.HalfHeight * 1.03f;
             bool mischief = available && !runtimeProbe && !input.Cancel && tray.MischiefEnabled;
             bool visit = available && tray.WindowsEnabled && body.VisitTarget(focused, false) != null;
+            var weights = ai?.EffectiveWeights ?? Weights.Neutral;
+            body.GrabResistance = weights.Mischief;
             var action = brain.Tick(new(input.Idle, speed, near, available, body.Moving, body.DeepSleep,
                 body.NearEdge, body.Elevated, visit, visit && body.VisitTarget(focused, true) != null,
                 tray.WindowsEnabled && snapshot!.Windows.Any(w => w.Bar == BarEdge.None),
                 mischief && tray.WindowsEnabled, mischief && tray.InteractionEnabled && body.HasCursorRoom(cursor, Intent.Latch),
-                now < focusUntil));
+                now < focusUntil), weights);
             if (action != Intent.None) Perform(action, cursor, true);
         }
     }
@@ -274,6 +286,7 @@ public partial class Main
         }
         if (now >= nextSave && !body.Busy)
         {
+            ai?.ExpireEvents();
             SaveState();
             nextSave = now + 10;
         }

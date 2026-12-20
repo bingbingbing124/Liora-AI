@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using DesktopPet.Behavior;
 using DesktopPet.Core;
 using DesktopPet.Core.Ai;
 using DesktopPet.Core.Events;
@@ -25,11 +26,15 @@ internal sealed class CompanionSession : IDisposable
     readonly ICompanionClient client;
     readonly Func<string, nint, bool, CancellationToken, (Perception Desktop, byte[]? Jpeg)> observe;
     readonly ChatMemory memory = new();
+    readonly CompanionProfile profile;
+    public Weights EffectiveWeights => profile.Memory.Effective(profile.Recipe, DateTimeOffset.Now);
+    public void RecordGrab() => profile.Record(Interaction.Grab, DateTimeOffset.Now);
+    public void ExpireEvents() => profile.ExpireEvents(DateTimeOffset.Now);
     readonly ObservationTimer timer = new();
     readonly ConcurrentQueue<Action> pending = new();
     readonly SettingsPanel panel;
     readonly ChatOverlay chat;
-    CancellationTokenSource? request, listing;
+    CancellationTokenSource? request, listing, compiling;
     AiSettings settings = new();
     SafetySample input;
     nint lastExternal;
@@ -60,10 +65,12 @@ internal sealed class CompanionSession : IDisposable
         try { settings = file.Load(); }
         catch { broken = true; notice = "读取失败，已停用 AI。重新填写并保存可重置配置。"; }
         Running = settings.Ready;
+        profile = new(config == null ? ProjectSettings.GlobalizePath("user://") : null,
+            DateTimeOffset.Now, settings.Personas[settings.Selected].Prompt);
         var theme = Ui.Style();
         float dpi = platform.DpiScale;
         chat = new(parent, theme, dpi, text => Start(text, true));
-        panel = new(parent, dpi, theme, Save, Fetch, Clear, Sound, () => pending.Enqueue(RefreshRendering));
+        panel = new(parent, dpi, theme, Save, Fetch, Clear, Sound, () => pending.Enqueue(RefreshRendering), profile, Compile);
         tray.ShowSound(settings.Volume, settings.Mute);
         tray.SettingsRequested += Open;
         tray.VolumeRequested += OpenSound;
@@ -78,7 +85,7 @@ internal sealed class CompanionSession : IDisposable
         RenderingServer.RenderLoopEnabled = panel.Open;
         Engine.MaxFps = panel.Open ? 30 : 5;
     }
-    void Open() => pending.Enqueue(() => { panel.Show(settings); panel.Notice(notice); });
+    void Open() => pending.Enqueue(() => { panel.Show(settings); panel.Notice(profile.Warning.Length > 0 ? profile.Warning : notice); });
     void OpenSound() => pending.Enqueue(() => panel.ShowSound(settings));
     void ToggleMute() => pending.Enqueue(() => Sound(settings.Volume, !settings.Mute));
     void Invite() => pending.Enqueue(() =>
@@ -168,6 +175,38 @@ internal sealed class CompanionSession : IDisposable
             });
         });
     }
+    void Compile(AiSettings draft)
+    {
+        if (compiling != null) return;
+        var before = profile.Recipe;
+        var prompt = draft.Personas[draft.Selected].Prompt;
+        var source = compiling = new(TimeSpan.FromSeconds(20));
+        var token = source.Token;
+        panel.Compiling = true;
+        panel.Notice("正在根据当前人设生成…");
+        _ = Task.Run(async () =>
+        {
+            BehaviorRecipe? result = null;
+            string error = "";
+            try
+            {
+                var answer = await client.CompilePersona(draft, token).ConfigureAwait(false);
+                result = before.Compile(prompt, answer);
+                token.ThrowIfCancellationRequested();
+            }
+            catch (Exception ex) { result = null; error = Failure(ex); }
+            pending.Enqueue(() =>
+            {
+                panel.Compiling = false;
+                compiling = null;
+                source.Dispose();
+                if (result == null) panel.Notice(error + " 原权重已保留。");
+                else if (!ReferenceEquals(before, profile.Recipe) || !panel.Matches(draft))
+                    panel.Notice("设置已变更，未覆盖当前权重。");
+                else panel.SaveRecipe(result);
+            });
+        });
+    }
     public void Manual()
     {
         manual++;
@@ -184,7 +223,14 @@ internal sealed class CompanionSession : IDisposable
     {
         if (hidden || !settings.Ready || disposed || platform.Locked) return;
         if (request != null && !user && !test) return;
-        if (user) timer.Reset();
+        string brief = "";
+        if (user)
+        {
+            timer.Reset();
+            var sent = DateTimeOffset.Now;
+            brief = profile.Memory.Brief(sent, profile.Recipe.MemoryEnabled, profile.Recipe.DynamicMoodEnabled);
+            profile.Record(Interaction.Chat, sent);
+        }
         Stop();
         userTurn = user || test;
         var source = request = new(TimeSpan.FromSeconds(90));
@@ -216,7 +262,7 @@ internal sealed class CompanionSession : IDisposable
                         if (request == source && !token.IsCancellationRequested) chat.Receive(current, false);
                     });
                 }
-                var reply = await client.Complete(s, seen, history, text, frame, Stream, token).ConfigureAwait(false);
+                var reply = await client.Complete(s, seen, history, text, frame, Stream, token, brief).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 pending.Enqueue(() =>
                 {
@@ -263,10 +309,19 @@ internal sealed class CompanionSession : IDisposable
             }
             return;
         }
-        if (!Running || hidden) return;
+        if (hidden) return;
+        if (e is Touched touch)
+        {
+            profile.Record(touch.Gesture switch
+            {
+                Gesture.Petting => Interaction.Pat, Gesture.Shake => Interaction.Shake, _ => Interaction.Click
+            }, DateTimeOffset.Now);
+        }
+        if (!Running) return;
         if (e is Touched { Gesture: Gesture.Poke }) chat.Invite();
         if (e is Touched { Gesture: Gesture.Shake }) shaken = true;
-        if (e is InteractionFinished result && settings.Reactions && !Paused && request == null && timer.TryReaction(now))
+        if (e is InteractionFinished result && settings.Reactions && !Paused && request == null &&
+            timer.TryReaction(now, profile.Recipe.Weights.Chattiness))
         {
             var detail = result.Outcome switch
             {
@@ -309,7 +364,7 @@ internal sealed class CompanionSession : IDisposable
             testPending = false;
             Start("请观察现在的桌面，主动说一句应景的话。", test: true);
         }
-        if (timer.Due(dt, settings.Minutes, Paused || request != null || pet.Dragging || testPending))
+        if (timer.Due(dt, settings.Minutes, Paused || request != null || pet.Dragging || testPending, profile.Recipe.Weights.Chattiness))
             Start("定时观察。用户专注时可只输出 [SILENT] 和动作，适合打招呼时自然聊一句。");
     }
     public void Place(float dt, DesktopRect work, DesktopRect bounds) =>
@@ -326,6 +381,8 @@ internal sealed class CompanionSession : IDisposable
         Stop();
         listing?.Cancel();
         listing?.Dispose();
+        compiling?.Cancel();
+        compiling?.Dispose();
         client.Dispose();
     }
 }

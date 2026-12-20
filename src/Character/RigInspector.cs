@@ -25,8 +25,11 @@ public sealed record RigDump(string Asset, string? Front, Joint[] Bones, Surface
 public sealed record ClothSettings(float ThighRadius = .051f, float PelvisRadius = .060f);
 public sealed record RigProfile(string Asset, float YawDegrees, Dictionary<string, string?> Bones,
     Dictionary<string, string[]> Chains, string? FaceMesh, Dictionary<string, string?> Morphs, Dictionary<string, string> Clips, Dictionary<string, float>? TipLengths = null, float[]? TipAxis = null, ClothSettings? Cloth = null);
+public sealed record LioraStyle(bool Enabled = false, string Ink = "off", float DetailBias = .8f, bool ColorGrade = true,
+    bool Supersample = true);
 public sealed record AppSettings(int ViewportSize = 420, int CharacterHeight = 270, float Gravity = 1850,
-    float MaxThrowSpeed = 2200, float Restitution = .39f, float Stiffness = 140, float Damping = 12, float DetachThreshold = 1650);
+    float MaxThrowSpeed = 2200, float Restitution = .39f, float Stiffness = 140, float Damping = 12, float DetachThreshold = 1650,
+    LioraStyle? Liora = null);
 
 public static class RigInspector
 {

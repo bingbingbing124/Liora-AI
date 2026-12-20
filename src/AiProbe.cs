@@ -30,9 +30,16 @@ public partial class Main
 
     sealed class LocalAnswer : HttpMessageHandler
     {
-        int turn;
+        int turn, compilations;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
+            if (request.Method == HttpMethod.Post && request.Content is StringContent)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(compilations++ == 0 ?
+                        """{"choices":[{"message":{"content":"{\"weights\":{\"peek\":1.6},\"summary\":\"好奇又警惕\"}"}}]}""" :
+                        """{"choices":[{"message":{"content":"invalid"}}]}""")
+                });
             const string chat = """
                 data: {"choices":[{"delta":{"reasoning_content":"hidden","content":"<thi"}}]}
 
@@ -51,6 +58,8 @@ public partial class Main
 
     void StartAiProbe()
     {
+        // Match the synthetic input and mock transport with a fixed, non-fullscreen desktop.
+        RebuildDesktop(M3Desktop());
         var file = new AiConfigFile(ProjectSettings.GlobalizePath("res://.godot/ai-probe-" + Guid.NewGuid() + ".json"),
             _ => "dummy", _ => "dummy");
         ai = new CompanionSession(this, platform!, tray!, body, events, PhysicalState, new OpenAiClient(new LocalAnswer()), file,

@@ -119,6 +119,12 @@ internal sealed partial class SecondaryBones
                 // out of a head lying on the platform must not sink it below.
                 var along = p - previous;
                 var direction = along.LengthSquared() > 1e-8f ? V.Normalize(along) : -V.UnitY;
+                // Keep long locks behind the gripped side edge after secondary motion.
+                if (body.Peeking && body.PeekSide != 0)
+                {
+                    var inward = new V(-body.PeekSide * (i == 0 ? .88f : .36f), i == 0 ? -.38f : -.9f, -.32f);
+                    direction = V.Normalize(V.Lerp(direction, inward, body.PeekBlend));
+                }
                 p = SpringChain.OnSphere(previous, direction, s.Lengths[i], floor(previous.X + direction.X * s.Lengths[i]), behind);
                 s.Solver.Correct(i, p);
                 // Aim this bone at its child along the solved segment.

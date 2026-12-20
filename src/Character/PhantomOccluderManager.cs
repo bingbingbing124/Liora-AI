@@ -18,11 +18,12 @@ internal sealed class PhantomOccluderManager
     CoordinateMapper mapper;
     public PhantomWindow[] Planes { get; private set; } = [];
     public float FrontDepth => Planes.Length == 0 ? 0 : mapper.Depth(Planes[^1].Z);
-    public PhantomOccluderManager(Node3D parent, Node3D model, Camera3D camera)
+    public PhantomOccluderManager(Node3D parent, Node3D model, Camera3D camera, LioraStyle? style)
     {
         this.parent = parent;
         this.camera = camera;
         shader = GD.Load<Shader>("res://shaders/phantom_occluder.gdshader") ?? throw new InvalidOperationException("Missing phantom shader");
+        var look = style is { Enabled: true } ? new LioraMaterials(style) : null;
         // Opaque geometry has already been drawn by the time a transparent
         // quad runs. During a masked pose, move these same surfaces after the
         // depth writer. Preserve the GLB's textures, shading, culling and ink.
@@ -30,6 +31,14 @@ internal sealed class PhantomOccluderManager
             for (int i = 0; i < m.Mesh.GetSurfaceCount(); i++)
             {
                 if (m.GetActiveMaterial(i) is not BaseMaterial3D source) continue;
+                if (look?.Apply(m, i, source) is ShaderMaterial styled)
+                {
+                    var masked = (ShaderMaterial)styled.Duplicate();
+                    masked.Shader = look.Masked;
+                    surfaces.Add((m, i, styled, masked));
+                    continue;
+                }
+                source = (BaseMaterial3D)m.GetActiveMaterial(i);
                 var copy = (BaseMaterial3D)source.Duplicate();
                 copy.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
                 copy.DepthDrawMode = BaseMaterial3D.DepthDrawModeEnum.Always;

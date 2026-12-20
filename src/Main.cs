@@ -22,6 +22,7 @@ public partial class Main : Node3D
     PassthroughController hull = null!;
     PetMotion body = null!;
     Camera3D camera = null!;
+    SubViewport? supersample;
     Node3D pivot = null!;
     TouchClassifier touch = new();
     DesktopSnapshot? snapshot;
@@ -129,13 +130,15 @@ public partial class Main : Node3D
             Current = true
         };
         AddChild(camera);
+        var style = profile.Asset == "assets/character/Liora_R12_Pet.glb" ? settings.Liora : null;
+        if (!headless && style is { Enabled: true, Supersample: true }) EnableSupersampling(window);
         AddChild(new DirectionalLight3D { RotationDegrees = new(-25, 25, 0), LightEnergy = 1.1f });
         baseScale = mapper.PixelsPerMeter;
         pivot.Scale = Vector3.One * baseScale; // Uniform calibration only. Never animate the mesh scale.
         var samples = SkinHull.Read(OS.HasFeature("editor") ? File.OpenRead(Path.Combine(root, profile.Asset)) : PackedRig.Model());
         animation = new(model, skeleton, profile, height, min.Y, samples);
         body.SetArmLengths(animation.ArmLengths * (settings.CharacterHeight / height));
-        phantom = new(this, model, camera);
+        phantom = new(this, model, camera, style);
         hull = new(samples, skeleton, camera, dpi, profile);
         // Outside this signal Godot restores the pre-modifier skeleton. Both
         // picking and the Win32 polygon must use the actual rendered pose.
@@ -161,6 +164,29 @@ public partial class Main : Node3D
         if (Live) SaveState();
         ready = true;
         GD.Print($"{profile.Asset}: {skeleton.GetBoneCount()} bones, {dump.Animations.Length} clips; {window.Size} @ {dpi}x; {hull.Polygon.Length} hull points; transparent={window.Transparent && window.TransparentBg}");
+    }
+
+    void EnableSupersampling(Window window)
+    {
+        supersample = new SubViewport
+        {
+            Name = "PetRender", Size = window.Size * 2, TransparentBg = true,
+            Msaa3D = Viewport.Msaa.Msaa8X,
+            RenderTargetUpdateMode = SubViewport.UpdateMode.Always
+        };
+        AddChild(supersample);
+        // Share the scene and lens, keeping projection and picking in native window pixels.
+        RenderingServer.ViewportAttachCamera(supersample.GetViewportRid(), camera.GetCameraRid());
+        window.Disable3D = true;
+        var display = new TextureRect
+        {
+            Name = "PetDisplay", Texture = supersample.GetTexture(),
+            ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize, MouseFilter = Control.MouseFilterEnum.Ignore,
+            TextureFilter = CanvasItem.TextureFilterEnum.Linear,
+            Material = new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.PremultAlpha }
+        };
+        AddChild(display);
+        display.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
     }
 
     void RebuildDesktop(DesktopSnapshot desktop)
@@ -315,6 +341,7 @@ public partial class Main : Node3D
         camera.Size = mapper.CameraSize;
         expectedSize = new(mapper.PhysicalSize, mapper.PhysicalSize);
         if (GetWindow().Size != expectedSize) GetWindow().Size = expectedSize;
+        if (supersample != null) supersample.Size = expectedSize * 2;
         hullDelta = 1.0 / 30;
         PositionPet();
         tray?.ShowScale(scale.Applied);
@@ -400,7 +427,11 @@ public partial class Main : Node3D
     void AnimateTouch(Point point, double time, bool over)
     {
         React(touch.Move(point, time, over));
-        if (touch.Dragging && !body.Dragging) body.Grab(touch.Start, touch.StartedAt, pressedGrip);
+        if (touch.Dragging && !body.Dragging)
+        {
+            body.Grab(touch.Start, touch.StartedAt, pressedGrip);
+            if (body.Dragging) ai?.RecordGrab();
+        }
         if (body.Dragging) body.Drag(point, time);
     }
     public override void _Process(double delta)
@@ -411,7 +442,7 @@ public partial class Main : Node3D
             double now = Time.GetTicksUsec() / 1e6;
             if (platform != null && !m3Probe)
             {
-                var desktop = platform.PollDesktop(now);
+                var desktop = runtimeProbe && ai != null ? snapshot! : platform.PollDesktop(now);
                 if (snapshot != desktop || windowsEnabled != tray!.WindowsEnabled) RebuildDesktop(desktop);
                 SetHidden(Live && (tray!.Hidden || desktop.Fullscreen || platform.Locked));
             }

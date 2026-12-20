@@ -12,15 +12,17 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using DesktopPet.Behavior;
 
 namespace DesktopPet.Core.Ai;
 
 public interface ICompanionClient : IDisposable
 {
     Task<string[]> Models(AiSettings settings, CancellationToken token);
+    Task<string> CompilePersona(AiSettings settings, CancellationToken token);
     bool AcceptsImages(AiSettings settings);
     Task<CompanionReply> Complete(AiSettings settings, Perception desktop, ChatLine[] history,
-        string message, byte[]? jpeg, Action<string> onText, CancellationToken token);
+        string message, byte[]? jpeg, Action<string> onText, CancellationToken token, string brief = "");
 }
 
 public sealed class OpenAiClient(HttpMessageHandler? transport = null) : ICompanionClient
@@ -68,8 +70,35 @@ public sealed class OpenAiClient(HttpMessageHandler? transport = null) : ICompan
             .OfType<string>().Where(id => id.Length is > 0 and <= 256).Distinct().Order().ToArray();
     }
 
+    static bool CompletionTokens(AiSettings s) =>
+        !s.Api!.Chat.Host.Equals("api.deepseek.com", StringComparison.OrdinalIgnoreCase) &&
+        new[] { "gpt-5", "o1", "o3", "o4" }.Any(id => s.Model.StartsWith(id, StringComparison.OrdinalIgnoreCase));
+
+    public async Task<string> CompilePersona(AiSettings s, CancellationToken token)
+    {
+        if (s.Api == null || s.Key.Length == 0 || s.Model.Length == 0) throw new InvalidOperationException();
+        using var req = Request(s, HttpMethod.Post, s.Api.Chat);
+        bool reasoning = CompletionTokens(s);
+        var payload = new Dictionary<string, object>
+        {
+            ["model"] = s.Model, ["stream"] = false, [reasoning ? "max_completion_tokens" : "max_tokens"] = 1024,
+            ["messages"] = new[] {
+                new { role = "system", content = BehaviorRecipe.Instruction },
+                new { role = "user", content = s.Personas[s.Selected].Prompt }
+            }
+        };
+        if (!reasoning) payload["temperature"] = .3;
+        if (s.Api.Chat.Host == "api.deepseek.com") payload["thinking"] = new { type = "disabled" };
+        req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+        using var response = await http.SendAsync(req, token).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false));
+        return doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString()
+            ?? throw new JsonException();
+    }
+
     public async Task<CompanionReply> Complete(AiSettings s, Perception desktop, ChatLine[] history,
-        string message, byte[]? jpeg, Action<string> onText, CancellationToken token)
+        string message, byte[]? jpeg, Action<string> onText, CancellationToken token, string brief = "")
     {
         if (!s.Ready) throw new InvalidOperationException();
         var endpoint = s.Api!.Chat;
@@ -77,10 +106,9 @@ public sealed class OpenAiClient(HttpMessageHandler? transport = null) : ICompan
         bool deep = endpoint.Host.Equals("api.deepseek.com", StringComparison.OrdinalIgnoreCase);
         bool thinking = deep;
         bool effort = s.Effort.Length > 0 || !deep && s.Model.StartsWith("gpt-5", StringComparison.OrdinalIgnoreCase);
-        bool completionTokens = !deep && (s.Model.StartsWith("gpt-5", StringComparison.OrdinalIgnoreCase) ||
-            new[] { "o1", "o3", "o4" }.Any(id => s.Model.StartsWith(id, StringComparison.OrdinalIgnoreCase)));
+        bool completionTokens = CompletionTokens(s);
         bool changedTokens = false, downgraded = false;
-        string system = desktop.Prompt(s);
+        string system = desktop.Prompt(s) + (brief.Length == 0 ? "" : "\n" + brief);
         for (int attempt = 0; attempt < 5; attempt++)
         {
             token.ThrowIfCancellationRequested();

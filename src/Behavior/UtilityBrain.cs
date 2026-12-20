@@ -3,7 +3,7 @@ using System;
 namespace DesktopPet.Behavior;
 
 public enum PersonalityMode { Gentle, Playful }
-public enum Intent { None, Stand, Stroll, Jog, Sprint, Rest, Explore, Climb, Taskbar, Peek, LookDown, Tilt, Nap, Latch, Tug, Push }
+public enum Intent { None, Stand, Stroll, Jog, Sprint, Rest, Explore, Climb, Taskbar, Peek, LookDown, Tilt, Nap, Latch, Tug, Push, Pounce }
 
 public readonly record struct Personality(float Curiosity, float EnergyDecay, float Playfulness, float Shyness,
     float ClimberAffinity, float NapPreference, float CursorInterest, float Mischief)
@@ -53,13 +53,14 @@ public sealed class UtilityBrain
     {
         nextChoice = Ticks + 65;
         if (action == Intent.Push) nextPush = Ticks + 3600;
-        if (action is Intent.Latch or Intent.Tug) nextCatch = Ticks + 600;
+        if (action is Intent.Latch or Intent.Tug or Intent.Pounce) nextCatch = Ticks + 600;
         if (action == Intent.Tug) nextTug = Ticks + 1800;
     }
 
     // One 100 ms step. No wall clock, window handles or platform RNG.
-    public Intent Tick(Observation o)
+    public Intent Tick(Observation o, Weights? weights = null)
     {
+        var w = weights ?? Weights.Neutral;
         Ticks++;
         bool lively = Mode == PersonalityMode.Playful;
         float play = Traits.Playfulness * .55f + (lively ? .45f : .08f);
@@ -80,21 +81,22 @@ public sealed class UtilityBrain
         bool edge = o.AtEdge && !wasAtEdge;
         wasAtEdge = o.AtEdge;
         if (!o.Available || o.Sleeping) return Intent.None;
-        if (o.IdleSeconds > 120 && Energy < .52f && Sleepiness > .69f) return Intent.Nap;
-        if (arrive && o.CanCatch && Ticks >= nextCatch &&
-            random.NextSingle() < (.12f + Traits.Mischief * .48f) * (lively ? 1 : .34f))
+        if (arrive && o.CanCatch && Ticks >= nextCatch)
         {
             var action = Ticks >= nextTug && random.NextSingle() < .35f ? Intent.Tug : Intent.Latch;
-            Cooldown(action);
-            return action;
+            if (random.NextSingle() < (.12f + Traits.Mischief * .48f) * (lively ? 1 : .34f) * w.For(action))
+            {
+                Cooldown(action);
+                return action;
+            }
         }
-        if (edge && o.Elevated && Ticks >= nextEdge && random.NextSingle() < .34f + .4f * Traits.Curiosity)
+        if (edge && o.Elevated && Ticks >= nextEdge && random.NextSingle() < (.34f + .4f * Traits.Curiosity) * w.For(Intent.LookDown))
         {
             nextEdge = Ticks + 100;
             nextChoice = Ticks + 16;
             return Intent.LookDown;
         }
-        if (still >= 8 && Ticks >= nextTilt && !o.Moving)
+        if (still > 0 && Ticks >= nextTilt && !o.Moving && still * w.For(Intent.Tilt) >= 8)
         {
             nextTilt = Ticks + 70;
             nextChoice = Ticks + 32;
@@ -106,11 +108,13 @@ public sealed class UtilityBrain
         Intent choice = Intent.Stand;
         void Score(Intent candidate, float utility)
         {
-            float score = utility + .65f * random.NextSingle();
+            float factor = candidate == Intent.Stand && o.Near ? (w.Lazy + w.Clingy) / 2 : w.For(candidate);
+            float score = (utility + .65f * random.NextSingle()) * factor;
             if (score > best) { best = score; choice = candidate; }
         }
         Score(Intent.Stand, .33f + (lively ? 0 : .17f));
         Score(Intent.Rest, .22f + Sleepiness * .62f + .13f * Traits.NapPreference);
+        if (o.IdleSeconds > 120 && Energy < .52f && Sleepiness > .69f) Score(Intent.Nap, .9f + Sleepiness);
         Score(Intent.Stroll, .38f + Activity * .14f);
         Score(Intent.Jog, .18f + Activity * .55f);
         Score(Intent.Sprint, .06f + Activity * .74f);
@@ -120,7 +124,9 @@ public sealed class UtilityBrain
         if (o.CanPeek) Score(Intent.Peek, .14f + Traits.Shyness * .32f + Curiosity * .2f + (o.Near ? .17f : 0));
         if (o.CanPush && Ticks >= nextPush && !quiet && random.NextSingle() < (lively ? .23f : .05f))
             Score(Intent.Push, .32f + .38f * Traits.Mischief);
-        if (choice == Intent.Push) Cooldown(choice);
+        if (o.CanCatch && !o.Near && !quiet && Ticks >= nextCatch)
+            Score(Intent.Pounce, .11f + .28f * Traits.CursorInterest + .22f * Activity);
+        if (choice is Intent.Push or Intent.Pounce) Cooldown(choice);
         return choice;
     }
 }

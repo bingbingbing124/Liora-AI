@@ -118,7 +118,8 @@ public sealed partial class PetMotion
             float length = MathF.Max(60, half.Y * .55f - grab.Y);
             float step = MathF.Min(dt, .05f);
             float swing = Swing;
-            angularSpeed += step * ((acceleration * MathF.Cos(swing) - settings.Gravity * MathF.Sin(swing)) / length - 5.5f * angularSpeed);
+            float damping = 5.5f * (.8f + .2f * GrabResistance);
+            angularSpeed += step * ((acceleration * MathF.Cos(swing) - settings.Gravity * MathF.Sin(swing)) / length - damping * angularSpeed);
             Angle = HangAngle + Math.Clamp(swing + step * angularSpeed, -.62f, .62f);
             lastPoint = cursor; lastVelocity = v; lastTime = now;
             if (!Grounded && MathF.Abs(v.X) > 1.2f * StandHeight && Math.Sign(v.X) != shakeSign)

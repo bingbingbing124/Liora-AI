@@ -1,13 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using DesktopPet.Behavior;
 using DesktopPet.Core.Ai;
 using Godot;
 using static DesktopPet.Companion.Ui;
 
 namespace DesktopPet.Companion;
 
-internal sealed class SettingsPanel
+internal sealed partial class SettingsPanel
 {
     readonly Window window, sound;
     readonly float dpi;
@@ -62,9 +63,10 @@ internal sealed class SettingsPanel
         return root;
     }
     public SettingsPanel(Node owner, float dpi, Theme style, Action<AiSettings, bool> save, Action<AiSettings> list,
-        Action clear, Action<int, bool> setSound, Action onVisibility)
+        Action clear, Action<int, bool> setSound, Action onVisibility, CompanionProfile profile, Action<AiSettings> compile)
     {
         this.dpi = dpi;
+        this.profile = profile;
         this.save = save;
         this.list = list;
         this.setSound = setSound;
@@ -85,8 +87,8 @@ internal sealed class SettingsPanel
         root.AddChild(scroll);
         var stack = Grow(new VBoxContainer());
         scroll.AddChild(stack);
-        VBoxContainer[] pages = [new(), new(), new()];
-        string[] names = ["连接与对话", "龙娘人设", "感知与声音"];
+        VBoxContainer[] pages = [new(), new(), new(), new(), new()];
+        string[] names = ["连接与对话", "龙娘人设", "行为权重", "相处记忆", "感知与声音"];
         var group = new ButtonGroup();
         for (int i = 0; i < pages.Length; i++)
         {
@@ -94,6 +96,8 @@ internal sealed class SettingsPanel
             var b = Grow(Button(names[i], () =>
             {
                 for (int p = 0; p < pages.Length; p++) pages[p].Visible = p == page;
+                if (page == 2) RefreshRecipe();
+                if (page == 3) RefreshJournal();
                 scroll.ScrollVertical = 0;
             }));
             b.ToggleMode = true;
@@ -158,9 +162,11 @@ internal sealed class SettingsPanel
         character.AddChild(Field("人设名称", name));
         character.AddChild(Text("角色提示词", 15, Plum));
         character.AddChild(prompt);
+        character.AddChild(personaNotice);
         character.AddChild(Hint("可直接修改预设。点击保存后，所选人设会用于下一轮对话。"));
         people.ItemSelected += i => { Remember(); SelectPerson((int)i); };
-        var sense = pages[2];
+        BuildProfile(pages[2], pages[3], compile);
+        var sense = pages[4];
         sense.AddChild(Text("桌面观察", 18, Plum));
         sense.AddChild(vision);
         sense.AddChild(Hint("开启识图后会将活动屏幕压缩为内存 JPEG，发送至所选服务。标题黑名单无法识别画面中的全部隐私。关闭识图仍会发送时间、进程、窗口标题和桌宠状态。"));
@@ -221,6 +227,8 @@ internal sealed class SettingsPanel
         personas.Clear();
         personas.AddRange(s.Personas);
         SelectPerson(s.Selected);
+        RefreshRecipe();
+        RefreshJournal();
         SyncSound(s);
         Endpoints();
         Center(window, 660, 670, dpi);
@@ -253,6 +261,7 @@ internal sealed class SettingsPanel
         people.Select(i);
         name.Text = personas[i].Name;
         prompt.Text = personas[i].Prompt;
+        CheckPersona();
     }
     AiSettings Draft()
     {

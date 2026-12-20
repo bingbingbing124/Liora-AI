@@ -207,6 +207,47 @@ public class AiTests
     }
 
     const string Final = """{"choices":[{"message":{"reasoning_content":"绝密","content":"你好[ACT:tilt_head]"}}]}""";
+
+    [Fact]
+    public async Task CompileOnlySendsPersonaOnceEvenOnFailure()
+    {
+        var stub = new Stub((200, Final), (400, "max_tokens"));
+        using var api = new OpenAiClient(stub);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => api.CompilePersona(Settings with { Key = "" }, default));
+        var answer = await api.CompilePersona(Settings, default);
+        Assert.Equal("你好[ACT:tilt_head]", answer);
+        using var json = JsonDocument.Parse(Assert.Single(stub.Requests));
+        var root = json.RootElement;
+        Assert.False(root.GetProperty("stream").GetBoolean());
+        Assert.Equal(.3, root.GetProperty("temperature").GetDouble());
+        var messages = root.GetProperty("messages");
+        Assert.Equal(2, messages.GetArrayLength());
+        Assert.Equal(BehaviorRecipe.Instruction, messages[0].GetProperty("content").GetString());
+        Assert.Equal(Settings.Personas[0].Prompt, messages[1].GetProperty("content").GetString());
+        await Assert.ThrowsAsync<HttpRequestException>(() => api.CompilePersona(Settings, default));
+        Assert.Equal(2, stub.Requests.Count);
+    }
+
+    [Fact]
+    public async Task BriefIsOnlyOnTheCurrentSystemMessage()
+    {
+        var stub = new Stub((200, Final), (200, Final));
+        using var api = new OpenAiClient(stub);
+        var history = new ChatMemory();
+        for (int i = 0; i < 30; i++) history.Commit(50, i.ToString(), new("回复", []));
+        var snapshot = history.Snapshot(20);
+        const string note = "相识第1天，喜欢茉莉茶";
+        var reply = await api.Complete(Settings, Seen, snapshot, "消息", null, _ => { }, default, note);
+        history.Commit(20, "消息", reply);
+        await api.Complete(Settings, Seen, history.Snapshot(20), "下一条", null, _ => { }, default);
+        using var json = JsonDocument.Parse(stub.Requests[0]);
+        var messages = json.RootElement.GetProperty("messages");
+        Assert.Equal(22, messages.GetArrayLength());
+        Assert.Equal(Seen.Prompt(Settings) + "\n" + note, messages[0].GetProperty("content").GetString());
+        Assert.DoesNotContain(history.Snapshot(50), x => x.Text.Contains(note));
+        using var next = JsonDocument.Parse(stub.Requests[1]);
+        Assert.DoesNotContain(next.RootElement.GetProperty("messages").EnumerateArray(), m => m.GetProperty("content").GetString()!.Contains(note));
+    }
     [Fact]
     public async Task ModelDiscoveryAndRealSseFragments()
     {

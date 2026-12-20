@@ -6,5 +6,12 @@
   "restitution": 0.39,
   "stiffness": 140,
   "damping": 12,
-  "detachThreshold": 1650
+  "detachThreshold": 1650,
+  "liora": {
+    "enabled": true,
+    "ink": "off",
+    "supersample": true,
+    "detailBias": 0.8,
+    "colorGrade": true
+  }
 }

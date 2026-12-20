@@ -40,6 +40,7 @@ public sealed partial class PetMotion
     Vector2 pressedAt, endBias, hangOffset;
     float inverted, liftAge;
     public GripHit Grip { get; private set; }
+    public float GrabResistance { get; set; } = 1;
     public float Inversion => inverted;
     public float Swing => Angle - HangAngle;
     float HangAngle => (Grip.Left ? -1 : 1) * 3.05f * inverted;

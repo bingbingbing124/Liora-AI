@@ -209,7 +209,7 @@ public sealed partial class CharacterAnimator
         if (held && !wasHeld) flail = 1;
         wasHeld = held;
         flail = held ? MathF.Max(MathF.Max(.3f, shaken), flail - dt * .5f) : float.Lerp(flail, 0, 1 - MathF.Exp(-10 * dt));
-        float k = flail * (1 - headHold), h = headHold;
+        float k = MathF.Min(1, flail * MathF.Sqrt(body.GrabResistance)) * (1 - headHold), h = headHold;
         if (k + h < .001f) return;
         foreach (var s in sides)
         {
