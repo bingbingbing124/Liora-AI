@@ -1,0 +1,10 @@
+{
+  "viewportSize": 420,
+  "characterHeight": 270,
+  "gravity": 1850,
+  "maxThrowSpeed": 2200,
+  "restitution": 0.39,
+  "stiffness": 140,
+  "damping": 12,
+  "detachThreshold": 1650
+}

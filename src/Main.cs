@@ -1,0 +1,551 @@
+using System;
+using System.IO;
+using System.Linq;
+using DesktopPet.Character;
+using DesktopPet.Behavior;
+using DesktopPet.Core.Events;
+using DesktopPet.Core;
+using DesktopPet.World;
+using DesktopPet.Platform;
+using DesktopPet.Platform.Windows;
+using Godot;
+using Point = System.Numerics.Vector2;
+
+namespace DesktopPet;
+
+public partial class Main : Node3D
+{
+    IDesktopPlatformBridge? platform;
+    TrayController? tray;
+    AppSettings settings = null!;
+    CharacterAnimator animation = null!;
+    PassthroughController hull = null!;
+    PetMotion body = null!;
+    Camera3D camera = null!;
+    Node3D pivot = null!;
+    TouchClassifier touch = new();
+    DesktopSnapshot? snapshot;
+    DesktopColliders colliders = null!;
+    PhantomOccluderManager phantom = null!;
+    readonly DisplayScale scale = new();
+    CoordinateMapper mapper;
+    string? statePath;
+    GripHit pressedGrip;
+    DesktopAction? pendingAction;
+    double actionAt;
+    bool hidden, windowsEnabled = true;
+    float dpi = 1, baseScale;
+    Point windowOrigin, desktopCenter;
+    double hullDelta;
+    bool headless, ready, smoke, springProbe, calibrationProbe, runtimeProbe;
+    Point startLift;
+    int frame;
+    bool swung, landed;
+    Vector2I expectedSize;
+
+    public override void _Ready()
+    {
+        try { Initialize(); }
+        catch (Exception e) { GD.PushError(e.ToString()); GetTree().Quit(1); }
+    }
+    void Initialize()
+    {
+        var args = OS.GetCmdlineUserArgs();
+        bool inspect = args.Contains("--inspect-rig");
+        headless = DisplayServer.GetName() == "headless";
+        m3Probe = args.Contains("--smoke-m3");
+        frameProbe = args.Contains("--smoke-edges");
+        runtimeProbe = OS.HasFeature("editor") && args.Contains("--smoke-runtime");
+        m4Probe = args.Contains("--smoke-m4");
+        galleryProbe = args.Contains("--pose-gallery");
+        scaleProbe = m4Probe && args.Contains("--test-150");
+        m3Probe |= frameProbe || m4Probe || galleryProbe;
+        springProbe = args.Contains("--smoke-springs");
+        calibrationProbe = args.Contains("--smoke-calibration");
+        smoke = calibrationProbe || springProbe || args.Contains("--smoke");
+        string? probe = args.FirstOrDefault(a => a.StartsWith("--smoke-desktop=", StringComparison.Ordinal));
+        if (probe != null) probeHandle = (nint)long.Parse(probe.Split('=')[1]);
+        var fixture = args.FirstOrDefault(a => a.StartsWith("--smoke-push=", StringComparison.Ordinal));
+        if (fixture != null && OS.HasFeature("editor") && !headless) pushFixture = (nint)long.Parse(fixture.Split('=')[1]);
+        string root = ProjectSettings.GlobalizePath("res://");
+        var (profile, options, dump) = OS.HasFeature("editor")
+            ? RigInspector.Scan(root, inspect ? s => GD.Print(s) : null)
+            : PackedRig.Scan(inspect);
+        if (inspect) { GetTree().Quit(); return; }
+        settings = options;
+        if (!smoke && probeHandle == 0 && pushFixture == 0 && !headless && !m3Probe && !runtimeProbe)
+        {
+            statePath = ProjectSettings.GlobalizePath("user://pet_state.json");
+            try { state = PetState.Load(statePath); scale.Restore(state.UserScale); }
+            catch (Exception ex) { statePath = null; GD.PushWarning($"State unavailable: {ex.Message}"); }
+        }
+        brain = new(state.PersonalitySeed, state.Personality);
+        windowsEnabled = state.WindowsEnabled;
+        events.SubscriberError += e => GD.PushWarning(e.Message);
+        var bounds = Bounds.Union(dump.Meshes.Select(m => m.LocalBounds));
+        var min = new Vector3(bounds.Min[0], bounds.Min[1], bounds.Min[2]);
+        var max = new Vector3(bounds.Max[0], bounds.Max[1], bounds.Max[2]);
+        float height = max.Y - min.Y;
+        float aspect = (max.X - min.X) / height;
+        if (height <= 0 || settings.ViewportSize < 128 || settings.CharacterHeight <= 0 ||
+            settings.CharacterHeight * MathF.Sqrt(1 + aspect * aspect) + 16 > settings.ViewportSize ||
+            settings.DetachThreshold <= 0 || settings.Gravity <= 0 || settings.MaxThrowSpeed <= 0 || settings.Restitution is < 0 or >= 1 || settings.Stiffness <= 0 || settings.Damping <= 0)
+            throw new InvalidDataException("Check app_settings.json: invalid physics or insufficient viewport padding for rotation");
+        var window = GetWindow();
+        window.TransparentBg = true;
+        if (!headless)
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Use --headless for GLB inspection outside Windows.");
+            window.Transparent = true;
+            window.Unfocusable = true;
+            var bridge = new Win32DwmBridge(window, settings.ViewportSize * scale.Applied);
+            platform = bridge;
+            dpi = platform.DpiScale;
+            snapshot = platform.PollDesktop(Time.GetTicksUsec() / 1e6);
+            GD.Print($"Desktop: hooks={bridge.HookCount}, monitors={snapshot.Monitors.Length}, windows={snapshot.Windows.Length}, taskbars={snapshot.Windows.Count(w => w.Bar != BarEdge.None)}, fullscreen={snapshot.Fullscreen}");
+        }
+        else window.Size = new(settings.ViewportSize, settings.ViewportSize);
+        mapper = new(settings.ViewportSize, settings.CharacterHeight, height, dpi, scale.Applied);
+        body = new(settings, aspect, new(1920, 1040), m3Probe ? () => .1f : null);
+        body.PixelScale = dpi;
+        body.Resize(scale.Applied);
+        colliders = new(this);
+        if (m3Probe) snapshot = M3Desktop();
+        if (probeHandle != 0 && headless) snapshot = SimulatedDesktop(0);
+        if (snapshot != null) { RebuildDesktop(snapshot); body.RestorePosition(state.Position); }
+        pivot = new Node3D { Name = "PetPivot" };
+        AddChild(pivot);
+        var model = GD.Load<PackedScene>("res://" + profile.Asset)?.Instantiate<Node3D>() ?? throw new InvalidDataException("Run godot --headless --import --quit first.");
+        pivot.AddChild(model);
+        model.RotationDegrees = new(0, profile.YawDegrees, 0);
+        model.Position = -(model.Basis * new Vector3((min.X + max.X) / 2, (min.Y + max.Y) / 2, 0));
+        var skeleton = model.FindChildren("*", "Skeleton3D", true, false).OfType<Skeleton3D>().First();
+        camera = new Camera3D
+        {
+            Projection = Camera3D.ProjectionType.Orthogonal,
+            Size = mapper.CameraSize,
+            Position = new(0, 0, 800),
+            Far = 1800,
+            Current = true
+        };
+        AddChild(camera);
+        AddChild(new DirectionalLight3D { RotationDegrees = new(-25, 25, 0), LightEnergy = 1.1f });
+        baseScale = mapper.PixelsPerMeter;
+        pivot.Scale = Vector3.One * baseScale; // Uniform calibration only. Never animate the mesh scale.
+        var samples = SkinHull.Read(OS.HasFeature("editor") ? File.OpenRead(Path.Combine(root, profile.Asset)) : PackedRig.Model());
+        animation = new(model, skeleton, profile, height, min.Y, samples);
+        body.SetArmLengths(animation.ArmLengths * (settings.CharacterHeight / height));
+        phantom = new(this, model, camera);
+        hull = new(samples, skeleton, camera, dpi, profile);
+        // Outside this signal Godot restores the pre-modifier skeleton. Both
+        // picking and the Win32 polygon must use the actual rendered pose.
+        skeleton.SkeletonUpdated += UpdateHull;
+        if (platform != null)
+        {
+            tray = new TrayController { Visible = false };
+            AddChild(tray);
+            tray.Setup(platform, Recall, mode => { ManualChoice(); body.Choose(mode); }, ArmAction,
+                value => { ManualChoice(); scale.Request(value, 0); }, state);
+            tray.Changed += PreferencesChanged;
+            if (Live && !runtimeProbe) StartCompanion();
+#if DEBUG
+            if (Live && runtimeProbe && args.Contains("--smoke-ai")) StartAiProbe();
+#endif
+        }
+        PositionPet();
+        animation.Advance(0, Vector2.Zero, Vector2.Zero, body);
+        hull.Update(0, platform, 0, [], 0);
+        animation.Schedule(0, desktopCenter);
+        expectedSize = window.Size;
+        SetHidden(Live && (snapshot?.Fullscreen == true || platform?.Locked == true), true);
+        if (Live) SaveState();
+        ready = true;
+        GD.Print($"{profile.Asset}: {skeleton.GetBoneCount()} bones, {dump.Animations.Length} clips; {window.Size} @ {dpi}x; {hull.Polygon.Length} hull points; transparent={window.Transparent && window.TransparentBg}");
+    }
+
+    void RebuildDesktop(DesktopSnapshot desktop)
+    {
+        bool recover = Live && ready && DisplaysChanged(snapshot!, desktop);
+        var saved = recover ? body.SavePosition() ?? state.Position : null;
+        snapshot = desktop;
+        windowsEnabled = tray?.WindowsEnabled ?? state.WindowsEnabled;
+        var world = DesktopTopologyBuilder.Build(desktop, dpi, windowsEnabled && !smoke);
+        body.SetDesktop(world);
+        colliders.Rebuild(world);
+        if (recover)
+        {
+            ManualChoice();
+            touch = new();
+            body.RestorePosition(saved);
+        }
+    }
+    void SetHidden(bool value, bool initial = false)
+    {
+        if (!initial && hidden == value) return;
+        hidden = value;
+        if (hidden && Live)
+        {
+            pendingAction = null;
+            CancelPlay();
+            platform!.StopTug();
+            SaveState();
+        }
+        events.Publish(new VisibilityChanged(!value));
+        platform?.Show(!value);
+        RenderingServer.RenderLoopEnabled = !value || ai?.PanelOpen == true;
+        if (value) scheduler.Evaluate(0, true, false, false, default);
+        Engine.MaxFps = value ? 5 : 60;
+    }
+    void Recall()
+    {
+        ManualChoice();
+        touch = new();
+        body.Recall();
+        PositionPet();
+    }
+    void ArmAction(DesktopAction action)
+    {
+        ManualChoice();
+        pendingAction = action;
+        waitReason = refusal = "";
+        if (action >= DesktopAction.Latch && body.PeekHandle != 0) body.Choose(Travel.Stand);
+        actionAt = Time.GetTicksUsec() / 1e6 + (action is DesktopAction.Taskbar or DesktopAction.Peek ? 0 : 2);
+    }
+    // Quick tests (Latch and later) stay armed for this long after the countdown.
+    const double ActionWindow = 3;
+    string waitReason = "";
+    void Act(double now, Point cursor)
+    {
+        if (pendingAction is not { } action || touch.Pressed) return;
+        if (action == DesktopAction.Tug && (input.Escape || input.JustPressed && now > actionAt - 1.8))
+        {
+            DropAction(action, input.Escape ? "Esc" : "mouse button pressed during countdown");
+            return;
+        }
+        if (now < actionAt) return;
+        if (action == DesktopAction.Tug && input.Button) { DropAction(action, "mouse button held at trigger time"); return; }
+        bool retry = action >= DesktopAction.Latch;
+        if (retry && now > actionAt + ActionWindow)
+        {
+            pendingAction = null;
+            Unavailable(action, waitReason.Length > 0 ? waitReason : "pet never settled");
+            return;
+        }
+        if (action != DesktopAction.Peek && body.PeekHandle != 0)
+        {
+            body.Choose(Travel.Stand);
+            return;
+        }
+        if (action is not (DesktopAction.Peek or DesktopAction.Tug) && (body.Recovery > 0 || !body.Grounded))
+        {
+            if (retry)
+            {
+                refusal = "角色还在移动或落地缓冲";
+                NoteWait(action, "pet not settled: " + body.ResizeBlocker);
+            }
+            return;
+        }
+        pendingAction = null;
+        refusal = refusalDetail = "";
+        refusalFinal = false;
+        bool started = action switch
+        {
+            DesktopAction.Window => body.GoTo(cursor),
+            DesktopAction.Taskbar => body.GoTo(body.Center, true),
+            DesktopAction.Chase => body.ChasePointer(cursor, desktopCenter.Y - animation.Head.Y),
+            DesktopAction.Peek => body.TogglePeek(),
+            _ => Perform(action switch
+            {
+                DesktopAction.Latch => Intent.Latch, DesktopAction.Tug => Intent.Tug, DesktopAction.Push => Intent.Push,
+                DesktopAction.Nap => Intent.Nap, DesktopAction.Tilt => Intent.Tilt, _ => Intent.LookDown
+            }, cursor, false)
+        };
+        if (started)
+        {
+            if (waitReason.Length > 0) GD.Print($"Action {action} started after waiting ({waitReason})");
+            waitReason = "";
+            if (tray != null) tray.Tooltip = "Liora · DesktopPet";
+            return;
+        }
+        string detail = refusalDetail.Length > 0 ? refusalDetail : "check support, visible ledge and headroom";
+        // A held key, a pointer micro-movement read as typing or a landing
+        // spring is momentary. Keep trying until the window closes instead of
+        // discarding the request on the first refused frame.
+        if (retry && !refusalFinal)
+        {
+            pendingAction = action;
+            NoteWait(action, detail);
+            return;
+        }
+        Unavailable(action, detail);
+    }
+    void NoteWait(DesktopAction action, string detail)
+    {
+        if (detail == waitReason) return;
+        waitReason = detail;
+        GD.Print($"Action {action} waiting: {detail}");
+    }
+    void DropAction(DesktopAction action, string why)
+    {
+        pendingAction = null;
+        waitReason = "";
+        GD.Print($"Action {action} cancelled: {why}");
+        if (tray != null) tray.Tooltip = why == "Esc" ? "Liora · 已取消：按下了 Esc" : "Liora · 已取消：倒计时内按下了鼠标键";
+    }
+    void Unavailable(DesktopAction action, string detail)
+    {
+        waitReason = "";
+        GD.Print($"Unavailable action {action}: {detail}");
+        if (tray != null) tray.Tooltip = refusal.Length > 0 ? "Liora · " + refusal : action switch
+        {
+            DesktopAction.Push => "Liora · 请选边框露出的普通窗口，松开按键后重试",
+            DesktopAction.Latch or DesktopAction.Tug => "Liora · 请松开按键，在屏幕中上部重试",
+            _ => "Liora · 请检查可见边缘和站立空间"
+        };
+    }
+    void CommitScale(double now)
+    {
+        if (!scale.Due(now) || !scale.Commit(now, !touch.Pressed && body.SettleForScale())) return;
+        float ratio = scale.Applied / mapper.UserScale;
+        mapper = mapper with { UserScale = scale.Applied };
+        body.Resize(scale.Applied);
+        baseScale = mapper.PixelsPerMeter;
+        pivot.Scale = Vector3.One * baseScale;
+        animation.Rescale(ratio);
+        camera.Size = mapper.CameraSize;
+        expectedSize = new(mapper.PhysicalSize, mapper.PhysicalSize);
+        if (GetWindow().Size != expectedSize) GetWindow().Size = expectedSize;
+        hullDelta = 1.0 / 30;
+        PositionPet();
+        tray?.ShowScale(scale.Applied);
+        SaveState();
+    }
+    void PositionPet()
+    {
+        pivot.Rotation = new(0, 0, -body.Angle + body.Lean);
+        float leg = body.HalfHeight - animation.SeatOffset;
+        var center = body.Center + new Point(-leg * MathF.Sin(body.Lean), body.HalfHeight - leg * MathF.Cos(body.Lean));
+        windowOrigin = mapper.Origin(center);
+        // Win32 rounds the host origin to whole physical pixels. Use its
+        // actual projection centre for edge IK so the toe meets the same
+        // pixel column as the depth quad, even on a fractional-DPI monitor.
+        desktopCenter = body.MaskHandle == 0 && !body.Engaged && !body.Resting && body.Mode != Travel.Sit ? center : mapper.ViewCenter(windowOrigin);
+        colliders.CenterOn(desktopCenter);
+        float z = phantom.Place(snapshot, body.MaskHandle, windowOrigin, mapper, body.PlaneOffset);
+        platform?.Move(windowOrigin);
+        var residual = body.Play == PlayPhase.Hang ? mapper.Residual(center, windowOrigin) : Point.Zero;
+        // Screen Y points down. IK uses the actual integer view centre and
+        // already sees this offset in the rig, so never add it a second time.
+        pivot.Position = new(residual.X, -residual.Y, z);
+    }
+    void UpdateHull()
+    {
+        if (hidden) return;
+        if (m4Probe) MeasureM4();
+        phantom.Contact(animation.Palms);
+        hull.Update(hullDelta, platform, (body.Tumbling || body.Inversion > 0 ? 23 : body.Dragging || body.Climbing || body.Flapping ? 9 : 0) * dpi * scale.Applied,
+            phantom.Planes, phantom.FrontDepth, body.Climbing ? body.Facing : 0, body.Peeking && body.PeekGrip > .8f);
+        hullDelta = 0;
+    }
+    void InputFrame(double now, Point cursor, Vector2 fromHead)
+    {
+        if (platform == null) return;
+        while (platform.TryRead(out var e))
+        {
+            var p = e.Position / dpi;
+            if (e.Cancel || !tray!.InteractionEnabled)
+            {
+                if (body.Dragging) body.Release(p, e.Time);
+                touch = new();
+                continue;
+            }
+            if (e.Zoom != 0)
+            {
+                if (hull.Contains(e.Position - windowOrigin)) scale.Wheel(e.Zoom, e.Time);
+                continue;
+            }
+            if (e.Down)
+            {
+                if (!hull.Contains(e.Position - windowOrigin)) continue;
+                ai?.Manual();
+                CancelPlay();
+                body.Wake();
+                brain.Interacted();
+                manualUntil = now + 6;
+                pressedGrip = animation.Pick(p);
+                touch.Press(p, e.Time);
+                pendingAction = null;
+            }
+            else
+            {
+                if (!touch.Pressed) continue;
+                AnimateTouch(p, e.Time, false);
+                if (body.Dragging) body.Release(p, e.Time);
+                else if (body.Peeking) body.Duck();
+                React(touch.Release(p, e.Time));
+            }
+        }
+        if (!tray!.InteractionEnabled)
+        {
+            if (body.Dragging) body.CancelGrab();
+            if (touch.Pressed) touch = new();
+            return;
+        }
+        var local = cursor * dpi - windowOrigin;
+        bool over = MathF.Abs(fromHead.X) < body.HalfHeight * .4f && fromHead.Y >= -body.HalfHeight * .3f &&
+            fromHead.Y < body.HalfHeight * .84f && hull.Contains(local);
+        AnimateTouch(cursor, now, over);
+        React(touch.Poll(now));
+    }
+    void AnimateTouch(Point point, double time, bool over)
+    {
+        React(touch.Move(point, time, over));
+        if (touch.Dragging && !body.Dragging) body.Grab(touch.Start, touch.StartedAt, pressedGrip);
+        if (body.Dragging) body.Drag(point, time);
+    }
+    public override void _Process(double delta)
+    {
+        if (!ready) return;
+        try
+        {
+            double now = Time.GetTicksUsec() / 1e6;
+            if (platform != null && !m3Probe)
+            {
+                var desktop = platform.PollDesktop(now);
+                if (snapshot != desktop || windowsEnabled != tray!.WindowsEnabled) RebuildDesktop(desktop);
+                SetHidden(Live && (tray!.Hidden || desktop.Fullscreen || platform.Locked));
+            }
+            float dt = smoke || probeHandle != 0 || m3Probe ? 1f / 60 : (float)Math.Min(delta, .1);
+            if (hidden)
+            {
+                ai?.Pump();
+                if (ai?.PanelOpen == true) Engine.MaxFps = 30;
+                if (body.Dragging) body.CancelGrab();
+                if (touch.Pressed) touch = new();
+                while (platform!.TryRead(out _)) { }
+                return;
+            }
+            var cursor = new Point(1500, 800);
+            if (Live)
+            {
+                input = platform!.SampleInput(now, out var physical);
+                cursor = physical / dpi;
+            }
+            var head = camera.UnprojectPosition(animation.Head) / dpi;
+            var offset = cursor - windowOrigin / dpi;
+            var fromHead = new Vector2(offset.X, offset.Y) - head;
+            if (runtimeProbe)
+            {
+                cursor = body.Lower + new Point(210, 45);
+                input = default;
+                SetMeta("life_ticks", brain.Ticks);
+                SetMeta("life_play", body.Play.ToString());
+                SetMeta("life_sleep", body.DeepSleep);
+                SetMeta("life_habit", body.Habit.ToString());
+            }
+            if (pushFixture != 0) DrivePushFixture(now);
+            else if (galleryProbe) DriveGallery();
+            else if (m4Probe) DriveM4();
+            else if (frameProbe) DriveEdges();
+            else if (m3Probe) DriveM3();
+            else if (probeHandle != 0) DriveProbe();
+            else if (smoke) DriveSmoke();
+            else if (!runtimeProbe) InputFrame(now, cursor, fromHead);
+
+            Act(now, cursor);
+            TickCompanion(now, dt, cursor);
+            if (Live) Think(now, dt, cursor, fromHead);
+            if (!m3Probe) body.TrackPointer(cursor, desktopCenter.Y - animation.Head.Y);
+            CommitScale(now);
+            body.Step(dt);
+            if (Live) AfterStep(now);
+            ai?.AfterMotion();
+            animation.Advance(dt, fromHead, new(cursor.X, cursor.Y), body);
+            PositionPet();
+            hullDelta += dt;
+            animation.Schedule(dt, desktopCenter);
+            if (Live) ScheduleFrame(now);
+            PlaceCompanion(dt);
+            tray?.ShowTravel(body.Mode);
+            if (galleryProbe) CheckGallery();
+            else if (m4Probe) CheckM4();
+            else if (frameProbe) CheckEdges();
+            else if (m3Probe) CheckM3();
+            else if (probeHandle != 0) CheckProbe();
+            else if (smoke) CheckSmoke(head);
+        }
+        catch (Exception e) { platform?.StopTug(); ready = false; GD.PushError(e.ToString()); GetTree().Quit(1); }
+    }
+    void DriveSmoke()
+    {
+        // Scripted input in work-area units. Never synthesize OS mouse events.
+        double now = frame / 60.0;
+        if (calibrationProbe)
+        {
+            if (frame == 1200) body.Mode = Travel.Sit;
+            if (frame == 2400) body.Mode = Travel.Stand;
+            return;
+        }
+        if (springProbe)
+        {
+            if (frame == 20)
+            {
+                startLift = body.Center - new Point(0, 60);
+                body.Grab(startLift, now);
+            }
+            if (frame is >= 20 and <= 226)
+            {
+                float t = Math.Clamp((frame - 20) / 40f, 0, 1);
+                float shake = frame is > 130 and < 190 ? MathF.Sin((frame - 130) * MathF.Tau / 30) * 100 : 0;
+                var point = startLift + new Point(-250 * t + shake, -330 * t);
+                body.Drag(point, now);
+                if (frame == 226) body.Release(point, now);
+            }
+            return;
+        }
+        if (frame == 10) animation.React(Gesture.Poke);
+        if (frame == 90) touch.Press(body.Center - new Point(0, 60), now);
+        if (frame is > 90 and <= 108)
+        {
+            float t = (frame - 90) / 18f;
+            var point = touch.Start - new Point(300 * t * t, 180 * t);
+            AnimateTouch(point, now, true);
+            if (frame == 108)
+            {
+                body.Release(point, now);
+                touch.Release(point, now);
+            }
+        }
+    }
+    void CheckSmoke(Vector2 head)
+    {
+        if (GetWindow().Size != expectedSize) throw new InvalidOperationException("Viewport changed during smoke test");
+        swung |= body.Dragging && MathF.Abs(body.Angle) > .01f;
+        if (!pivot.Scale.IsEqualApprox(Vector3.One * baseScale)) throw new InvalidOperationException("Rig scale changed");
+        landed |= body.LandingCompression > .025f && animation.PelvisDrop > .01f;
+        if (calibrationProbe)
+        {
+            if (++frame >= 2470) GetTree().Quit();
+            return;
+        }
+        if (++frame == 90 && !springProbe)
+        {
+            var poly = hull.Polygon;
+            GD.Print($"Smoke: clip={animation.Playing}, hull X={poly.Min(p => p.X):F1}..{poly.Max(p => p.X):F1}, Y={poly.Min(p => p.Y):F1}..{poly.Max(p => p.Y):F1}, head={head}");
+            bool ok = poly.Length >= 3 && poly.All(p => p.IsFinite() && p.X >= 0 && p.Y >= 0 && p.X <= GetWindow().Size.X && p.Y <= GetWindow().Size.Y) && animation.SmokeReactionActive;
+            if (!ok) throw new InvalidOperationException("Clip or hull smoke check failed");
+        }
+        if (frame == (springProbe ? 335 : 270))
+        {
+            GD.Print($"Smoke: size={expectedSize}, swing={swung}, kneeAbsorption={landed}, grounded={body.Grounded}");
+            GetTree().Quit(swung && landed && body.Grounded ? 0 : 1);
+        }
+    }
+    public override void _ExitTree()
+    {
+        platform?.StopTug();
+        ai?.Dispose();
+        if (ready) SaveState();
+        platform?.Dispose();
+    }
+}

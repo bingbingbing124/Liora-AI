@@ -1,0 +1,285 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using DesktopPet.Core.Ai;
+using Godot;
+using static DesktopPet.Companion.Ui;
+
+namespace DesktopPet.Companion;
+
+internal sealed class SettingsPanel
+{
+    readonly Window window, sound;
+    readonly float dpi;
+    readonly CheckBox enabled = new() { Text = "启用 AI 陪伴" }, vision = new() { Text = "开启识图 / 桌面感知" },
+        context = new() { Text = "保留上下文" }, reactions = new() { Text = "互动后偶尔吐槽（至少间隔 2 分钟）" },
+        brief = new() { Text = "限制短句回复" }, mute = new() { Text = "静音" }, trayMute = new() { Text = "静音" };
+    readonly CheckBox quickVision = new() { Text = "发送活动屏幕截图" };
+    readonly LineEdit url = new() { PlaceholderText = "https://api.example.com" },
+        key = new() { Secret = true, PlaceholderText = "仅在本机用户目录加密保存" },
+        model = new() { PlaceholderText = "可直接输入模型名" }, name = new();
+    readonly Label modelsUrl = Hint(""), chatUrl = Hint(""), status = Hint(""), percent = Text(""), trayPercent = Text("");
+    readonly OptionButton provider = Options("自定义 OpenAI 兼容中转站", "DeepSeek 官方 (https://api.deepseek.com)"),
+        models = Options("选择模型"), effort = Options("关闭", "低 (low)", "中 (medium)", "高 (high)"),
+        interval = Options(AiSettings.Intervals.Select(i => i == 0 ? "关闭" : $"{i} 分钟").ToArray()), people = Options();
+    readonly TextEdit prompt = new() { WrapMode = TextEdit.LineWrappingMode.Boundary, CustomMinimumSize = new(0, 236) };
+    readonly SpinBox count = Number(0, 50), tokens = Number(1, 393216), limit = Number(1, 4096);
+    readonly HSlider volume = Slider(), trayVolume = Slider();
+    readonly Button fetch;
+    readonly string[] efforts = ["", "low", "medium", "high"];
+    readonly List<Persona> personas = [];
+    readonly Action<AiSettings, bool> save;
+    readonly Action<AiSettings> list;
+    readonly Action<int, bool> setSound;
+    int selected;
+    bool loading;
+    public bool Open => window.Visible || sound.Visible;
+    public bool Querying { get => fetch.Disabled; set => fetch.Disabled = value; }
+
+    static HSlider Slider() => Grow(new HSlider { MinValue = 0, MaxValue = 100, Step = 1, CustomMinimumSize = new(110, 30) });
+    static SpinBox Number(int min, int max) => new() { MinValue = min, MaxValue = max, Step = 1, CustomMinimumSize = new(113, 0) };
+    static OptionButton Options(params string[] labels)
+    {
+        var choice = new OptionButton { FitToLongestItem = false, ClipText = true, CustomMinimumSize = new(135, 0) };
+        foreach (var label in labels) choice.AddItem(label);
+        return choice;
+    }
+    static HBoxContainer Field(string caption, Control field, Control? other = null)
+    {
+        var label = Text(caption);
+        label.CustomMinimumSize = new(98, 0);
+        var row = Row(label, Grow(field));
+        if (other != null) row.AddChild(other);
+        return row;
+    }
+    static VBoxContainer Content(Window w, int margin)
+    {
+        var surface = new PanelContainer();
+        surface.AddThemeStyleboxOverride("panel", Box(Paper, 0, margin, margin));
+        Fill(w, surface);
+        var root = new VBoxContainer();
+        surface.AddChild(root);
+        return root;
+    }
+    public SettingsPanel(Node owner, float dpi, Theme style, Action<AiSettings, bool> save, Action<AiSettings> list,
+        Action clear, Action<int, bool> setSound, Action onVisibility)
+    {
+        this.dpi = dpi;
+        this.save = save;
+        this.list = list;
+        this.setSound = setSound;
+        window = Native(owner, "Liora  ·  AI 陪伴与聊天设置", new(660, 670), style);
+        sound = Native(owner, "Liora  ·  气泡音量", new(370, 116), style);
+        window.VisibilityChanged += onVisibility;
+        sound.VisibilityChanged += onVisibility;
+        var mini = Content(sound, 15);
+        mini.AddChild(Row(Text("气泡音量", 17), Grow(new Control()), trayMute));
+        mini.AddChild(Row(trayVolume, trayPercent));
+        trayVolume.ValueChanged += _ => SoundEdited();
+        trayMute.Toggled += _ => SoundEdited();
+        var root = Content(window, 22);
+        root.AddChild(Row(Grow(Text("Liora   /   AI 陪伴", 22, Plum)), enabled));
+        var nav = new HBoxContainer();
+        root.AddChild(nav);
+        var scroll = new ScrollContainer { HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled, SizeFlagsVertical = Control.SizeFlags.ExpandFill };
+        root.AddChild(scroll);
+        var stack = Grow(new VBoxContainer());
+        scroll.AddChild(stack);
+        VBoxContainer[] pages = [new(), new(), new()];
+        string[] names = ["连接与对话", "龙娘人设", "感知与声音"];
+        var group = new ButtonGroup();
+        for (int i = 0; i < pages.Length; i++)
+        {
+            int page = i;
+            var b = Grow(Button(names[i], () =>
+            {
+                for (int p = 0; p < pages.Length; p++) pages[p].Visible = p == page;
+                scroll.ScrollVertical = 0;
+            }));
+            b.ToggleMode = true;
+            b.ButtonGroup = group;
+            b.ButtonPressed = i == 0;
+            nav.AddChild(b);
+            pages[i].Visible = i == 0;
+            stack.AddChild(pages[i]);
+        }
+        var api = pages[0];
+        api.AddChild(Field("渠道", provider));
+        api.AddChild(Field("API 地址", url));
+        api.AddChild(Field("API Key", key));
+        fetch = Button("获取模型", Fetch);
+        api.AddChild(Field("模型", model, Row(models, fetch)));
+        api.AddChild(Row(Text("思考强度"), Grow(effort), Text("最大输出 tokens"), tokens));
+        api.AddChild(Row(context, count, Text("条"), Grow(new Control()), Button("清空对话记忆", clear)));
+        api.AddChild(Row(brief, limit, Text("字以内"), Grow(new Control()), quickVision));
+        quickVision.Toggled += on => vision.SetPressedNoSignal(on);
+        vision.Toggled += on => quickVision.SetPressedNoSignal(on);
+        api.AddChild(Hint("启用后，对话、时间、进程和过滤后的窗口标题将发往下方服务。勾选识图还会发送活动屏幕截图。"));
+        models.ItemSelected += i => { if (i > 0) model.Text = models.GetItemText((int)i); };
+        provider.ItemSelected += i =>
+        {
+            if (loading) return;
+            url.Editable = i == 0;
+            key.Clear();
+            url.Text = i == 1 ? AiSettings.DeepSeek : "";
+            model.Clear();
+            Endpoints();
+        };
+        string? boundAuthority = null;
+        url.TextChanged += _ =>
+        {
+            var authority = ApiEndpoints.Parse(url.Text)?.Chat.Authority;
+            if (boundAuthority != null && !string.Equals(boundAuthority, authority, StringComparison.OrdinalIgnoreCase))
+            {
+                key.Clear();
+                boundAuthority = null;
+            }
+            Endpoints();
+        };
+        window.VisibilityChanged += () =>
+        {
+            boundAuthority = window.Visible ? ApiEndpoints.Parse(url.Text)?.Chat.Authority : null;
+            if (!window.Visible) key.Text = "";
+        };
+        key.TextChanged += _ =>
+        {
+            boundAuthority = ApiEndpoints.Parse(url.Text)?.Chat.Authority;
+            ClearModels();
+        };
+        var character = pages[1];
+        character.AddChild(Row(Grow(people), Button("新建预设", () =>
+        {
+            Remember();
+            personas.Add(new($"自定义 {personas.Count - 1}", ""));
+            SelectPerson(personas.Count - 1);
+            name.GrabFocus();
+            name.SelectAll();
+        })));
+        character.AddChild(Field("人设名称", name));
+        character.AddChild(Text("角色提示词", 15, Plum));
+        character.AddChild(prompt);
+        character.AddChild(Hint("可直接修改预设。点击保存后，所选人设会用于下一轮对话。"));
+        people.ItemSelected += i => { Remember(); SelectPerson((int)i); };
+        var sense = pages[2];
+        sense.AddChild(Text("桌面观察", 18, Plum));
+        sense.AddChild(vision);
+        sense.AddChild(Hint("开启识图后会将活动屏幕压缩为内存 JPEG，发送至所选服务。标题黑名单无法识别画面中的全部隐私。关闭识图仍会发送时间、进程、窗口标题和桌宠状态。"));
+        sense.AddChild(Row(Text("主动观察"), Grow(interval), Button("立即观察发言一次", () => Apply(true))));
+        sense.AddChild(reactions);
+        sense.AddChild(Hint("测试会保存并收起设置。全屏、锁屏、隐藏或离开电脑 10 分钟后暂停主动观察。"));
+        sense.AddChild(new HSeparator());
+        sense.AddChild(Row(Grow(Text("气泡声音", 18, Plum)), mute));
+        sense.AddChild(Row(volume, percent));
+        volume.ValueChanged += x => percent.Text = $"{x:0}%";
+        root.AddChild(new HSeparator());
+        foreach (var label in new[] { modelsUrl, chatUrl })
+        {
+            label.MaxLinesVisible = 1;
+            label.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+            root.AddChild(label);
+        }
+        status.MaxLinesVisible = 2;
+        root.AddChild(Row(Grow(status), Button("取消", window.Hide), Button("保存设置", () => Apply(false), true)));
+    }
+
+    void SoundEdited()
+    {
+        if (!loading) setSound((int)trayVolume.Value, trayMute.ButtonPressed);
+    }
+    public void SyncSound(AiSettings s)
+    {
+        loading = true;
+        volume.Value = trayVolume.Value = s.Volume;
+        percent.Text = trayPercent.Text = $"{s.Volume}%";
+        mute.ButtonPressed = trayMute.ButtonPressed = s.Mute;
+        loading = false;
+    }
+    public void ShowSound(AiSettings s)
+    {
+        SyncSound(s);
+        Center(sound, 370, 116, dpi);
+    }
+    public void Show(AiSettings s)
+    {
+        if (window.Visible) { window.GrabFocus(); return; }
+        loading = true;
+        enabled.ButtonPressed = s.Enabled;
+        provider.Select(s.Official ? 1 : 0);
+        url.Editable = !s.Official;
+        url.Text = s.BaseUrl;
+        key.Text = s.Key;
+        model.Text = s.Model;
+        effort.Select(Array.IndexOf(efforts, s.Effort));
+        context.ButtonPressed = s.Context;
+        count.Value = s.HistoryCount;
+        tokens.Value = s.MaxTokens;
+        brief.ButtonPressed = s.Short;
+        limit.Value = s.Limit;
+        quickVision.ButtonPressed = vision.ButtonPressed = s.Vision;
+        reactions.ButtonPressed = s.Reactions;
+        interval.Select(Array.IndexOf(AiSettings.Intervals, s.Minutes));
+        personas.Clear();
+        personas.AddRange(s.Personas);
+        SelectPerson(s.Selected);
+        SyncSound(s);
+        Endpoints();
+        Center(window, 660, 670, dpi);
+    }
+    public void Notice(string text) => status.Text = text;
+    void Endpoints()
+    {
+        var api = ApiEndpoints.Parse(url.Text);
+        modelsUrl.Text = modelsUrl.TooltipText = $"GET    {api?.Models?.AbsoluteUri ?? "请输入 HTTPS 地址或本机 HTTP 地址"}";
+        chatUrl.Text = chatUrl.TooltipText = $"POST  {api?.Chat?.AbsoluteUri ?? "…"}";
+        ClearModels();
+    }
+    void ClearModels() { models.Clear(); models.AddItem("选择模型"); }
+    public void Populate(AiSettings from, string[] ids)
+    {
+        if (from.Api != ApiEndpoints.Parse(url.Text) || key.Text.Trim() != from.Key) return;
+        ClearModels();
+        foreach (string id in ids) models.AddItem(id);
+        int index = Array.IndexOf(ids, model.Text);
+        if (index < 0 && model.Text == "" && ids.Length > 0) { model.Text = ids[0]; index = 0; }
+        models.Select(index + 1);
+        Notice($"获取到 {ids.Length} 个模型，可手动填写。");
+    }
+    void Remember() => personas[selected] = new(name.Text.Trim(), prompt.Text.Trim());
+    void SelectPerson(int i)
+    {
+        people.Clear();
+        foreach (var p in personas) people.AddItem(p.Name);
+        selected = i;
+        people.Select(i);
+        name.Text = personas[i].Name;
+        prompt.Text = personas[i].Prompt;
+    }
+    AiSettings Draft()
+    {
+        Remember();
+        foreach (var n in new[] { tokens, count, limit }) n.Apply();
+        return new AiSettings
+        {
+            Enabled = enabled.ButtonPressed, Official = provider.Selected == 1, BaseUrl = url.Text,
+            Key = key.Text, Model = model.Text, Effort = efforts[effort.Selected], Context = context.ButtonPressed,
+            HistoryCount = (int)count.Value, MaxTokens = (int)tokens.Value, Short = brief.ButtonPressed, Limit = (int)limit.Value,
+            Vision = vision.ButtonPressed, Minutes = AiSettings.Intervals[interval.Selected], Reactions = reactions.ButtonPressed,
+            Volume = (int)volume.Value, Mute = mute.ButtonPressed, Personas = personas.ToArray(), Selected = selected
+        }.Normalize();
+    }
+    void Fetch()
+    {
+        var s = Draft();
+        if (s.Api == null || s.Key == "") { Notice("请先填写有效的地址和 API Key。"); return; }
+        list(s);
+    }
+    void Apply(bool observe)
+    {
+        var s = Draft();
+        if (personas.Any(p => p.Name == "" || p.Prompt == "")) { Notice("请补全人设名称和提示词。"); return; }
+        if ((observe || s.Enabled) && !s.Ready) { Notice("请启用 AI 并填写有效地址、密钥和模型。"); return; }
+        if (s.BaseUrl != "" && s.Api == null) { Notice("地址需要 HTTPS 或本机 HTTP，不能含查询参数。"); return; }
+        save(s, observe);
+    }
+    public void Hide() => window.Hide();
+}

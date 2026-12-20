@@ -1,0 +1,103 @@
+{
+  "asset": "assets/character/Liora_R12_Pet.glb",
+  "yawDegrees": 0,
+  "bones": {
+    "root": "Root",
+    "hips": "Hips",
+    "spine": "Spine",
+    "chest": "Chest",
+    "neck": "Neck",
+    "head": "Head",
+    "clavicleL": "Clavicle_L",
+    "clavicleR": "Clavicle_R",
+    "toesL": "Toes_L",
+    "toesR": "Toes_R",
+    "jaw": null,
+    "EyeL": null,
+    "EarL": null,
+    "HairNapeL": "HairNape_L",
+    "WingBaseL": "WingBase_L",
+    "EyeR": null,
+    "EarR": null,
+    "HairNapeR": "HairNape_R",
+    "WingBaseR": "WingBase_R"
+  },
+  "cloth": { "thighRadius": 0.051, "pelvisRadius": 0.060 },
+  "tipAxis": [0, 1, 0],
+  "tipLengths": {
+    "tail": 0.178,
+    "hairL": 0.45,
+    "hairR": 0.45,
+    "skirtFrontL": 0.332,
+    "skirtFrontR": 0.332,
+    "skirtSideL": 1.21,
+    "skirtSideR": 1.21,
+    "skirtBack": 0.646
+  },
+  "chains": {
+    "wingL": ["WingBase_L", "WingArm_L"],
+    "wingR": ["WingBase_R", "WingArm_R"],
+    "wingRaysL": ["WingRay1_L", "WingRay2_L", "WingRay3_L", "WingRay4_L"],
+    "wingRaysR": ["WingRay1_R", "WingRay2_R", "WingRay3_R", "WingRay4_R"],
+    "hairL": ["HairNape_L", "HairFlow_L", "HairTip_L"],
+    "hairR": ["HairNape_R", "HairFlow_R", "HairTip_R"],
+    "tail": ["Tail01", "Tail02", "Tail03", "Tail04", "Tail05", "Tail06", "Tail07", "Tail08", "Tail09", "Tail10", "Tail11"],
+    "skirtFrontL": ["SkirtFront_L"],
+    "skirtFrontR": ["SkirtFront_R"],
+    "skirtSideL": ["SkirtSide_L"],
+    "skirtSideR": ["SkirtSide_R"],
+    "skirtBack": ["SkirtTrain", "SkirtHem"],
+    "thumbL": ["Thumb1_L", "Thumb2_L", "Thumb3_L"],
+    "indexL": ["Index1_L", "Index2_L", "Index3_L"],
+    "middleL": ["Middle1_L", "Middle2_L", "Middle3_L"],
+    "ringL": ["Ring1_L", "Ring2_L", "Ring3_L"],
+    "littleL": ["Little1_L", "Little2_L", "Little3_L"],
+    "thumbR": ["Thumb1_R", "Thumb2_R", "Thumb3_R"],
+    "indexR": ["Index1_R", "Index2_R", "Index3_R"],
+    "middleR": ["Middle1_R", "Middle2_R", "Middle3_R"],
+    "ringR": ["Ring1_R", "Ring2_R", "Ring3_R"],
+    "littleR": ["Little1_R", "Little2_R", "Little3_R"],
+    "handL": [
+      "UpperArm_L",
+      "Forearm_L",
+      "Hand_L"
+    ],
+    "footL": [
+      "Thigh_L",
+      "Shin_L",
+      "Foot_L"
+    ],
+    "handR": [
+      "UpperArm_R",
+      "Forearm_R",
+      "Hand_R"
+    ],
+    "footR": [
+      "Thigh_R",
+      "Shin_R",
+      "Foot_R"
+    ]
+  },
+  "faceMesh": "Visage",
+  "morphs": {
+    "shy": "Shy",
+    "smile": "Smile",
+    "surprise": "Surprise",
+    "jaw": "MouthOpen",
+    "BlinkL": "Blink_L",
+    "GazeXL": "GazeX_L",
+    "GazeYL": "GazeY_L",
+    "BlinkR": "Blink_R",
+    "GazeXR": "GazeX_R",
+    "GazeYR": "GazeY_R"
+  },
+  "clips": {
+    "Idle": "Idle",
+    "Breathe": "Breathe",
+    "Wave": "Wave",
+    "Listen": "Listen",
+    "Hello": "Hello",
+    "Walk": "Walk",
+    "SitRest": "Seated"
+  }
+}
