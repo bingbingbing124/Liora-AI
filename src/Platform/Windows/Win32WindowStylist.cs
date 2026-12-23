@@ -24,6 +24,13 @@ internal sealed class Win32WindowStylist : IDisposable
     internal nint Handle => hwnd;
     readonly SubclassProc handler;
     readonly Queue<PointerEdge> edges = new();
+    string[]? drop;
+    public string[]? TakeDrop()
+    {
+        var files = drop;
+        drop = null;
+        return files;
+    }
     bool captured;
     internal volatile bool Locked;
     readonly bool listening;
@@ -55,6 +62,7 @@ internal sealed class Win32WindowStylist : IDisposable
             (GetWindowLongPtrW(hwnd, GWL_EXSTYLE).ToInt64() & flags) != flags ||
             !SetWindowSubclass(hwnd, handler, 1, 0)) throw new Win32Exception();
         listening = WTSRegisterSessionNotification(hwnd, 0);
+        DragAcceptFiles(hwnd, true);
         // Some Godot builds activate their splash HWND before managed _Ready.
         // Hiding the active HWND hands focus back to Windows; never force-focus another app.
         if (GetForegroundWindow() == hwnd) ShowWindow(hwnd, 0);
@@ -73,6 +81,20 @@ internal sealed class Win32WindowStylist : IDisposable
     // Queue edges on the HWND thread. Do not drive scene methods from a native callback.
     nint WindowProc(nint h, uint msg, nint w, nint l, nuint id, nuint data)
     {
+        if (msg == 0x0233) // WM_DROPFILES. Never open files or touch the scene from the window proc.
+        {
+            try
+            {
+                if (Locked || captured || drop != null) return 0;
+                uint count = DragQueryFileW(w, uint.MaxValue, null, 0);
+                uint length = count == 1 ? DragQueryFileW(w, 0, null, 0) : 0;
+                if (length is 0 or > 32767) { drop = []; return 0; }
+                var path = new System.Text.StringBuilder((int)length + 1);
+                if (DragQueryFileW(w, 0, path, length + 1) == length) drop = [path.ToString()];
+            }
+            finally { DragFinish(w); }
+            return 0;
+        }
         if (msg == 0x02B1) // WM_WTSSESSION_CHANGE
         {
             if (w is 7 or 2 or 4) Locked = true;
@@ -103,6 +125,7 @@ internal sealed class Win32WindowStylist : IDisposable
     }
     public void Move(Vector2 physicalOrigin)
     {
+        if (!Core.DesktopRecovery.Writable(physicalOrigin)) return;
         int x = (int)MathF.Round(physicalOrigin.X), y = (int)MathF.Round(physicalOrigin.Y);
         if (previous == (x, y)) return;
         if (!SetWindowPos(hwnd, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)) throw new Win32Exception();
@@ -110,6 +133,7 @@ internal sealed class Win32WindowStylist : IDisposable
     }
     public void Show(bool visible)
     {
+        if (!visible) drop = null;
         if (!visible && captured) ReleaseCapture();
         ShowWindow(hwnd, visible ? 4 : 0); // SW_SHOWNOACTIVATE / SW_HIDE
     }
@@ -149,11 +173,15 @@ internal sealed class Win32WindowStylist : IDisposable
 
     public void Dispose()
     {
+        DragAcceptFiles(hwnd, false);
         if (captured) ReleaseCapture();
         if (listening) WTSUnRegisterSessionNotification(hwnd);
         RemoveWindowSubclass(hwnd, handler, 1);
     }
     [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+    [DllImport("shell32")] static extern void DragAcceptFiles(nint window, bool accept);
+    [DllImport("shell32", CharSet = CharSet.Unicode)] static extern uint DragQueryFileW(nint drop, uint index, System.Text.StringBuilder? name, uint length);
+    [DllImport("shell32")] static extern void DragFinish(nint drop);
     [DllImport("gdi32", SetLastError = true)] static extern nint CreatePolyPolygonRgn(Point[] p, int[] counts, int length, int mode);
     [DllImport("gdi32", SetLastError = true)] static extern nint CreateRectRgn(int l, int t, int r, int b);
     [DllImport("gdi32")] static extern bool DeleteObject(nint obj);

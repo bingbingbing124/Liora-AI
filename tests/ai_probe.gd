@@ -24,6 +24,17 @@ func run():
     var tray = scene.find_children("*", "StatusIndicator",true,false)[0]
     var popup = tray.get_node(tray.menu)
     var companion = popup.get_item_submenu_node(popup.get_item_index(62))
+    var args = OS.get_cmdline_user_args()
+    var blocked = "push_window" if args.has("--test-denied") else "tug_cursor" if args.has("--test-denied-tug") else ""
+    if args.has("--test-quiet"):
+        var quiet_menu = popup.get_item_submenu_node(popup.get_item_index(61))
+        quiet_menu.id_pressed.emit(36)
+        if not quiet_menu.is_item_checked(quiet_menu.get_item_index(36)): quit(1); return
+    var embodied = args.has("--test-embodied")
+    if blocked != "" or args.has("--test-wave") or embodied:
+        # Isolate model ordering from random autonomous choices in these longer cases.
+        var behavior = popup.get_item_submenu_node(popup.get_item_index(61))
+        if behavior.is_item_checked(behavior.get_item_index(30)): behavior.id_pressed.emit(30)
     var windows = scene.get_children().filter(func(w): return w is Window)
     print("AI child windows ",windows.size())
     if windows.size() != 5:
@@ -80,6 +91,10 @@ func run():
         return
     button(settings,"感知与声音").pressed.emit()
     await create_timer(.3).timeout
+    if embodied:
+        for label in ["发送过滤后的窗口标题与进程名","发送活动屏幕截图","分享心情、精力、最近互动类型与熟悉程度"]:
+            if button(settings,label).button_pressed: quit(1); return
+        button(settings,"分享心情、精力、最近互动类型与熟悉程度").button_pressed = true
     render(settings,"voice")
     button(settings,"保存设置").pressed.emit()
     await create_timer(.5).timeout
@@ -107,8 +122,25 @@ func run():
     await create_timer(.4).timeout
     if not editor.visible: quit(1); return
     field.text = "你今天在做什么呢？"
+    if embodied:
+        if not scene.CheckDialogue("shake"): quit(1); return
+        field.text = "别生气啦，去右下角坐下，我们放松一会儿吧。"
     field.text_submitted.emit(field.text)
     await create_timer(1.3).timeout
+    if embodied:
+        if not scene.CheckDialogue("comfort") or scene.ProbeObservations() != 0:
+            print("DIALOGUE comfort/move failed ",scene.get_meta("model_result","none"))
+            quit(1); return
+        print("DIALOGUE comfort, lower right, sit and relax passed")
+    if blocked != "":
+        if scene.get_meta("model_result","") != blocked + "/Denied" or scene.get_meta("life_play") != "None":
+            quit(1); return
+        print("AI denied unsafe sequence")
+    if OS.get_cmdline_user_args().has("--test-wave"):
+        if scene.has_meta("model_result"): quit(1); return
+        await create_timer(2.0).timeout
+        if scene.get_meta("model_result","") != "sit/Completed": quit(1); return
+        print("AI wave then seated")
     var valid = true
     var heard = false
     for i in [0,1]:
@@ -121,6 +153,31 @@ func run():
             if "hidden" in l.text or "ACT" in l.text or l.lines_skipped != 0: valid = false
             if "窗台" in l.text and l.size.y > 20 and l.lines_skipped == 0: heard = true
     valid = valid and heard and not Rect2i(windows[0].position,windows[0].size).intersects(Rect2i(windows[1].position,windows[1].size))
+    if embodied:
+        for stage in ["late","waiting","replace","release","clean"]:
+            if not scene.CheckDialogue(stage):
+                print("DIALOGUE failed at ",stage)
+                quit(1); return
+            await create_timer(.65 if stage=="late" else .25).timeout
+        print("DIALOGUE delayed reply discarded")
+        companion.id_pressed.emit(40)
+        await create_timer(.3).timeout
+        if not button(settings,"分享心情、精力、最近互动类型与熟悉程度").button_pressed: quit(1); return
+        button(settings,"启用 AI 陪伴").button_pressed = false
+        button(settings,"保存设置").pressed.emit()
+        await create_timer(.2).timeout
+        var calls = scene.ProbeRequests()
+        companion.id_pressed.emit(40)
+        await create_timer(.25).timeout
+        button(settings,"获取模型").pressed.emit()
+        button(settings,"根据人设生成行为权重").pressed.emit()
+        button(settings,"立即观察发言一次").pressed.emit()
+        if not scene.CheckDialogue("off"): quit(1); return
+        await create_timer(.65).timeout
+        valid = valid and scene.ProbeRequests()==calls and scene.ProbeObservations()==0
+        print("DIALOGUE disabled zero new requests and no capture = ",valid)
+        quit(0 if valid else 1)
+        return
     companion.id_pressed.emit(42)
     await create_timer(.35).timeout
     render(windows[4],"slider")

@@ -76,6 +76,7 @@ public sealed partial class PetMotion
         if (desktop != null)
         {
             var work = desktop.Primary.Work;
+            path = work.X;
             Center = Vector2.Max(work.Min + half, work.Max - half - new Vector2(60, 0));
             SetLimits(Center);
         }

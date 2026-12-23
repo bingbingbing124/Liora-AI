@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Godot;
 using DesktopPet.Core;
+using DesktopPet.Behavior;
 
 namespace DesktopPet.Character;
 
@@ -28,6 +29,7 @@ public sealed partial class CharacterAnimator
     public System.Numerics.Vector2 ArmLengths => ik.ArmLengths;
     internal float GripError => ik.GripError;
     internal System.Numerics.Vector2 TailPoint => ik.TailPoint;
+    internal bool TailReached => ik.TailReached;
     public void Rescale(float ratio)
     {
         secondary.Rescale(ratio);
@@ -41,22 +43,31 @@ public sealed partial class CharacterAnimator
     readonly Dictionary<int, float> originalShapes = new();
     readonly AnimationGraph graph;
     readonly ThreeLayerHfsm states = new();
-    readonly Random random = new();
+    readonly Random random;
     readonly int headId;
     float time, nextBlink = 1.8f, attention, cooldown, happy, surprise;
     Vector2 eyes, head, lastCursor;
     public BaseState State => states.Base;
     public OverrideState Physics => states.Physics;
-    public bool Active => states.Base is BaseState.Wave or BaseState.Hello or BaseState.Listen || states.Life == LifeState.Happy;
+    public PoseSample? PerformancePose { get; set; }
+    public Behavior.Expression? Expression { get; set; }
+    float delight, wary, expect, sleepy, alert;
+    internal float ExpressionWeight => delight + wary + MathF.Abs(expect) + sleepy + alert;
+    internal float NativeSmile { get; private set; }
+    internal float FaceValue(string role) => face != null && morphs.TryGetValue(role, out int index)
+        ? face.GetBlendShapeValue(index) : 0;
+    public float ClipLength(Core.Performance item) => graph.Performances.Length(item);
+    public bool Active => PerformancePose != null || states.Base is BaseState.Wave or BaseState.Hello or BaseState.Listen || states.Life == LifeState.Happy;
     public string Playing => graph.Playing;
     public string WalkClip => graph.WalkClip;
     public string SeatClip => graph.SeatClip;
-    public bool SmokeReactionActive => graph.Waving;
+    public bool SmokeReactionActive => PerformancePose is { Clip.Id: "wave", Weight: > .9f };
     public Vector3 Head { get; private set; }
 
     public CharacterAnimator(Node3D model, Skeleton3D rig, RigProfile profile, float height, float meshFloor,
-        Dictionary<string, System.Numerics.Vector3[]> samples)
+        Dictionary<string, System.Numerics.Vector3[]> samples, int? seed = null)
     {
+        random = seed.HasValue ? new Random(seed.Value) : new Random();
         skeleton = rig;
         this.model = model;
         yaw = Mathf.DegToRad(profile.YawDegrees);
@@ -86,13 +97,14 @@ public sealed partial class CharacterAnimator
         pose = new(rig, model.GetParent<Node3D>(), joints, height, yaw);
         ik = new(rig, pose, joints, profile, model.GetParent<Node3D>(), meshFloor, samples);
         support = new(rig, joints, profile.Cloth?.PelvisRadius ?? .06f);
-        secondary = new(rig, profile, joints, height);
+        secondary = new(rig, profile, joints, height, seed);
         rig.ModifierCallbackModeProcess = Skeleton3D.ModifierCallbackModeProcessEnum.Manual;
         modifier.Apply = Modify;
         rig.AddChild(modifier);
         GD.Print($"Final pose: {modifier.GetPath()}");
     }
     public void React(Gesture gesture) => states.React(gesture);
+    public void StopHappyTail() => secondary.StopHappyTail();
     public void HappyTail() => secondary.HappyTail();
     void Shape(string role, float weight, bool additive = false)
     {
@@ -109,13 +121,13 @@ public sealed partial class CharacterAnimator
         time += dt;
         attention -= dt;
         cooldown -= dt;
-        if (cursor.DistanceSquaredTo(lastCursor) > 4 && cooldown <= 0 && cursorFromHead.Length() < 700)
+        if (Expression == null && cursor.DistanceSquaredTo(lastCursor) > 4 && cooldown <= 0 && cursorFromHead.Length() < 700)
         {
             attention = 1.2f + random.NextSingle() * 2.4f;
             cooldown = attention + .8f + random.NextSingle() * 2;
         }
         lastCursor = cursor;
-        states.Tick(dt, body, attention > 0);
+        states.Tick(dt, body, attention > 0 || Expression is { Attention: not AttentionKind.None });
         frameBody = body;
         if (states.Base == BaseState.LightJog) stride = RunStride.Advance(stride, body.TravelDistance, 2 * body.HalfHeight);
         if (states.Base == BaseState.FastRun) stride = SprintStride.Advance(stride, body.TravelDistance, 2 * body.HalfHeight);
@@ -128,6 +140,7 @@ public sealed partial class CharacterAnimator
         motion.Advance(dt, body.Dragging ? body.DragVelocity : body.Velocity, body.Swing,
             (body.Dragging && !body.Grounded) || body.Play == PlayPhase.Hang, flying, body.Climbing, striding ? body.TravelSpeed : 0);
         graph.Advance(dt, states.Base, body, motion.Trot, stride);
+        if (Expression != null) NativeSmile = FaceValue("smile");
         float Ease(float rate) => 1 - MathF.Exp(-rate * dt);
         bool supported = Seated(body) && body.Grounded && !body.Dragging && body.Recovery <= 0;
         seatedWeight = supported ? MathF.Min(1, seatedWeight + dt / .24f) : 0;
@@ -144,6 +157,30 @@ public sealed partial class CharacterAnimator
         model.Rotation = new(0, yaw + turn, 0);
         // The supplied asset has signed gaze shapes rather than eyeball bones.
         var target = attention > 0 || body.Peeking ? (cursorFromHead / 230).LimitLength() * states.AimWeight : Vector2.Zero;
+        // Work only on free idle channels, before IK and secondary dynamics.
+        if (Expression is { } cue && PerformancePose == null && states.Physics == OverrideState.None &&
+            states.Base is BaseState.Idle or BaseState.Breathe or BaseState.SitRest &&
+            body.Habit == Habit.None && !body.Moving && !body.Busy && !body.Surprised)
+        {
+            var feeling = cue.Feeling;
+            float blend = Ease(6);
+            float hover = cue.Attention == AttentionKind.Hover ? 1 : 0;
+            delight = float.Lerp(delight, Math.Clamp(.95f * feeling.Mood + cue.Welcome + .18f * hover, 0, 1), blend);
+            wary = float.Lerp(wary, MathF.Max(feeling.Guard, -.6f * feeling.Mood), blend);
+            expect = float.Lerp(expect, feeling.Reserved ? -hover : hover, blend);
+            sleepy = float.Lerp(sleepy, cue.Sleepy, blend);
+            alert = float.Lerp(alert, feeling.Excitement, blend);
+            target = new(cue.Look.X - .28f * wary, cue.Look.Y + .18f * wary);
+            if (!cue.Speaking)
+            {
+                float native = Math.Clamp(NativeSmile, 0, 1);
+                float smile = (native + (1 - native) * delight) * (1 - wary);
+                if (delight > 0 || wary > 0) Shape("smile", smile - NativeSmile, true);
+                Shape("shy", .68f * wary);
+                Shape("surprise", .26f * alert);
+            }
+        }
+        else delight = wary = expect = sleepy = alert = 0;
         if (body.Reaching)
         {
             var delta = (body.PointerTarget - body.Center) / body.HalfHeight;
@@ -153,7 +190,7 @@ public sealed partial class CharacterAnimator
         if (body.Habit is Habit.Sleep or Habit.Nod or Habit.Stretch || body.Busy || body.Glance > 0) target = default;
         head = head.Lerp(target, Ease(4));
         eyes = eyes.Lerp((target - head * .38f).LimitLength(), Ease(15));
-        float blink = MathF.Max(0, 1 - MathF.Abs(time - nextBlink) / .095f);
+        float blink = MathF.Max(0, 1 - MathF.Abs(time - nextBlink) / (.095f + .075f * sleepy));
         if (time > nextBlink + .10f) nextBlink = time + 2.1f + random.NextSingle() * 3.8f;
         if (body.Habit == Habit.Tilt) blink = MathF.Max(blink, 1 - MathF.Abs(body.HabitTime - 1.45f) / .11f);
         blink = MathF.Max(blink, MathF.Max(body.Nod, body.Curl));
@@ -208,6 +245,8 @@ public sealed partial class CharacterAnimator
         HangModesty(body);
         Kitten(body, dt);
         Reel(body);
+        if (PerformancePose is { } sample && !body.Dragging && body.Grounded)
+            graph.Performances.Apply(skeleton, sample);
         ik.Clock = time;
         if (body.Curl > 0)
         {
@@ -222,11 +261,23 @@ public sealed partial class CharacterAnimator
         pose.Add("EyeL", eyes.Y * .25f, eyes.X * .4f);
         pose.Add("EyeR", eyes.Y * .25f, eyes.X * .4f);
         CompanionPose(body);
+        if (ExpressionWeight > 0)
+        {
+            pose.Add("head", .19f * sleepy - .07f * delight, -.11f * wary, .14f * expect + .065f * delight);
+            pose.Add("chest", .08f * wary - .045f * delight + .06f * sleepy);
+            foreach (var side in sides)
+            {
+                pose.Add(side.Sign > 0 ? "clavicleL" : "clavicleR", 0, 0, side.Sign * (.13f * wary - .045f * expect));
+                pose.Add(side.Wing, .06f * alert, side.Sign * (.22f * wary - .14f * delight),
+                    side.Sign * (.17f * delight - .10f * sleepy));
+            }
+        }
         pose.End(dt, body, SeatOffset);
         float seated = MotionDynamics.Smooth(seatedWeight);
         ik.Apply(body, desktopOrigin, SeatOffset, seated);
         support.Align(pose, -body.Lip - desktopOrigin.Y, 2 * body.HalfHeight, body.Curl, seated);
-        secondary.Solve(dt, desktopOrigin, body, motion.Trot, Seated(body), SeatOffset, sprint, turn);
+        secondary.Solve(dt, desktopOrigin, body, motion.Trot, Seated(body), SeatOffset, sprint, turn, delight, wary);
+        ik.ReachTail(body, seated);
         ik.Capture(body);
         Head = headId < 0 ? skeleton.GlobalPosition : skeleton.ToGlobal(skeleton.GetBoneGlobalPose(headId).Origin);
     }

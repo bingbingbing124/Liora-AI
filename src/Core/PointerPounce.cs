@@ -53,9 +53,11 @@ public sealed partial class PetMotion
         return above <= 260 ? PouncePhase.Jump : PouncePhase.Fly;
     }
 
-    public bool ChasePointer(Vector2 position, float headY)
+    bool visualPounce;
+    public bool ChasePointer(Vector2 position, float headY, bool visualOnly = false)
     {
         if (!Chase(position.X)) return false;
+        visualPounce = visualOnly;
         Pounce = PouncePhase.Tracking;
         previousPointer = position;
         TrackPointer(position, headY);
@@ -78,6 +80,7 @@ public sealed partial class PetMotion
     }
     void EndPounce()
     {
+        visualPounce = false;
         Pounce = PouncePhase.None;
         WingPounce = false;
         pounceTime = ReachBlend = runSpeed = 0;

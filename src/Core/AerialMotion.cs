@@ -8,6 +8,26 @@ namespace DesktopPet.Core;
 public sealed partial class PetMotion
 {
     Route? route;
+    uint routePid;
+    public nint Destination => route?.Goal.Handle ?? AnchorHandle;
+    public uint ProcessOf(nint handle) => desktop == null || handle == 0 ? 0 :
+        Array.Find(desktop.Windows, w => w.Handle == handle).ProcessId;
+    public bool HasWindow(nint handle, uint pid)
+    {
+        if (desktop != null)
+            foreach (var window in desktop.Windows)
+                if (window.Handle == handle && window.ProcessId == pid) return true;
+        return false;
+    }
+    public void CancelJourney()
+    {
+        if (PeekHandle != 0) { Choose(Travel.Stand); return; }
+        if (!Navigating && !Climbing) return;
+        if (Climbing) { Drop(); return; }
+        CancelRoute();
+        Mode = Travel.Stand;
+        if (!Grounded && !Dragging) BeginFall();
+    }
     float windup, flightTime, fallStart, departureY;
     float? chaseX;
     bool eligible, settling;
@@ -83,6 +103,23 @@ public sealed partial class PetMotion
         var point = (target.Bounds.Min + target.Bounds.Max) / 2;
         return PlanDestination(point, desktop.Nearest(point), handle, false, true);
     }
+    internal Vector2 SafeGoal { get; private set; }
+    public bool GoToSafePlace(string place, Vector2 cursor)
+    {
+        if (desktop == null || !CanResize || place is not ("come_near" or "lower_right" or "lower_left")) return false;
+        bool near = place == "come_near";
+        if (near && !DesktopRecovery.Writable(cursor)) return false;
+        var screen = desktop.Nearest(near ? cursor : Center);
+        var area = screen.Work;
+        float lo = area.Left + half.X + 12, hi = area.Right - half.X - 12;
+        if (hi < lo || area.Y.Length < StandHeight) return false;
+        float side = near ? cursor.X + (cursor.X < (lo + hi) / 2 ? 1 : -1) * (half.X + 32) :
+            place == "lower_right" ? hi : lo;
+        float x = Math.Clamp(side, lo, hi);
+        if (!PlanDestination(new(x, area.Bottom - 1), screen, 0, false, true)) return false;
+        SafeGoal = new(x, area.Bottom - half.Y);
+        return true;
+    }
     bool PlanDestination(Vector2 pointer, MonitorArea monitor, nint handle, bool preferClimb, bool fly)
     {
         if (desktop == null) return false;
@@ -90,7 +127,7 @@ public sealed partial class PetMotion
         float distance = float.PositiveInfinity, goalX = 0;
         void Consider(WalkableLedge e)
         {
-            var m = desktop.Nearest(new(Math.Clamp(pointer.X, e.Span.Start, e.Span.End - .001f), e.Y));
+            var m = e.Handle == 0 ? monitor : desktop.Nearest(new(Math.Clamp(pointer.X, e.Span.Start, e.Span.End - .001f), e.Y));
             float lo = MathF.Max(e.Span.Start + FootInset, m.Work.Left + half.X);
             float hi = MathF.Min(e.Span.End - FootInset, m.Work.Right - half.X);
             if (hi < lo || e.Y < m.Work.Top + StandHeight || e.Y > m.Work.Bottom + .01f) return;
@@ -105,6 +142,7 @@ public sealed partial class PetMotion
         if (selected is not { } edge) return false;
         if (MathF.Abs(edge.Y - Center.Y - half.Y) < .01f && path.Contains(goalX) && edge.Span.Contains(Center.X)) return Chase(goalX);
         Mode = Travel.Stand;
+        routePid = ProcessOf(edge.Handle);
         route = fly ? new Route(RouteKind.Flight, edge, new(goalX, edge.Y - half.Y), default)
             : new PlatformNavGraph(desktop, StandHeight, settings.Gravity).Plan(Center, edge, goalX, preferClimb);
         direction = goalX > Center.X ? 1 : -1;
@@ -114,6 +152,7 @@ public sealed partial class PetMotion
     bool GoalValid(Route r)
     {
         if (r.Goal.Handle == 0) return MathF.Abs(desktop!.Nearest(r.Target).Work.Bottom - r.Goal.Y) < .01f;
+        if (!HasWindow(r.Goal.Handle, routePid)) return false;
         foreach (var e in desktop!.Ledges)
         {
             if (e.Handle != r.Goal.Handle || MathF.Abs(e.Y - r.Goal.Y) > .01f) continue;

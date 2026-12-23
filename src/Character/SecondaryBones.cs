@@ -19,7 +19,8 @@ internal sealed partial class SecondaryBones
     }
     readonly Skeleton3D rig;
     readonly List<Chain> chains = [];
-    readonly TailBrain brain = new();
+    readonly TailBrain brain;
+    internal void StopHappyTail() => brain.StopHappy();
     internal void HappyTail() => brain.Happy();
     readonly SkirtDynamics skirt = new();
     readonly Basis character;
@@ -37,8 +38,9 @@ internal sealed partial class SecondaryBones
     static Q Num(Quaternion q) => new(q.X, q.Y, q.Z, q.W);
     static Vector3 God(V v) => new(v.X, v.Y, v.Z);
 
-    public SecondaryBones(Skeleton3D rig, RigProfile profile, Dictionary<string, int> ids, float height)
+    public SecondaryBones(Skeleton3D rig, RigProfile profile, Dictionary<string, int> ids, float height, int? seed)
     {
+        brain = new(seed);
         this.rig = rig;
         character = new Basis(Vector3.Up, -Mathf.DegToRad(profile.YawDegrees));
         hips = ids.GetValueOrDefault("hips", -1);
@@ -111,7 +113,8 @@ internal sealed partial class SecondaryBones
         RescaleHair(ratio);
         started = false;
     }
-    public void Solve(float dt, Vector3 origin, PetMotion frame, float run, bool seated, float seatOffset, float sprint, float heading)
+    public void Solve(float dt, Vector3 origin, PetMotion frame, float run, bool seated, float seatOffset, float sprint, float heading,
+        float delight, float wary)
     {
         if (hips < 0 || chains.Count == 0) return;
         body = frame;
@@ -205,7 +208,14 @@ internal sealed partial class SecondaryBones
                 {
                     // Neither the authored side curl nor the animated tail
                     // rotations are part of the neutral target.
-                    direction = brain.Direction(u, relaxed, hang);
+                    direction = brain.Direction(u, relaxed, hang, delight, wary);
+                    if (body.TailCurl > 0 && seated && !body.Dragging)
+                    {
+                        // Curl around the outside of the right hip, through the existing spring.
+                        float turn = 3.7f * u;
+                        var aim = new V(-MathF.Sin(turn), -.22f + .62f * u, -MathF.Cos(turn));
+                        direction = V.Lerp(direction, V.Normalize(aim), body.TailCurl);
+                    }
                     if (body.Curl > 0) direction = V.Lerp(direction, TailBrain.Neutral(u), body.Curl);
                     direction.Y += .11f * run + .29f * sprint;
                 }

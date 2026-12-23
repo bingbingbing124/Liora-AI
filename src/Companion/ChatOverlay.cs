@@ -16,9 +16,11 @@ internal sealed class ChatOverlay
     {
         public readonly Window Window;
         public readonly PanelContainer Surface = new();
+        readonly StyleBoxFlat surfaceStyle = Box(new Color("fffaf0"), 39, 18, 10, new Color("dbceed"));
         public readonly Label Caption = Text("", 13, Plum), Line = Text("", 17);
         public readonly BubbleWindow Click = new();
         public readonly Label Glyph = Text("", 17);
+        Vector2I hitRegionSize;
         public void Settle()
         {
             Line.VisibleCharacters = -1;
@@ -27,18 +29,16 @@ internal sealed class ChatOverlay
         public DesktopRect? Rect;
         public Bubble(Node owner, Theme style, float dpi)
         {
-            Window = Native(owner, "Liora", new((int)(314 * dpi), (int)(121 * dpi)), style, true, true);
+            Window = Native(owner, "Liora", new((int)(314 * dpi), (int)(78 * dpi)), style, true, true);
             Window.ContentScaleFactor = dpi;
-            var box = Box(new Color("fffaf0"), 23, 18, 10, new Color("dbceed"));
-            Surface.AddThemeStyleboxOverride("panel", box);
+            Surface.AddThemeStyleboxOverride("panel", surfaceStyle);
             var stack = new VBoxContainer();
             stack.AddThemeConstantOverride("separation", 3);
             Surface.AddChild(stack);
             stack.AddChild(Row(Grow(Caption), Text("对话  ›", 13, Subtle)));
             Line.AutowrapMode = TextServer.AutowrapMode.WordSmart;
             Line.MaxLinesVisible = 3;
-            Line.SizeFlagsVertical = Control.SizeFlags.ExpandFill;
-            Line.CustomMinimumSize = new Vector2(274, 76);
+            Line.CustomMinimumSize = new Vector2(274, 22);
             Line.AddThemeConstantOverride("line_spacing", 0);
             Line.VisibleCharactersBehavior = TextServer.VisibleCharactersBehavior.CharsAfterShaping;
             stack.AddChild(Line);
@@ -46,10 +46,20 @@ internal sealed class ChatOverlay
             Glyph.Hide();
             Fill(Window, Surface);
         }
+        public void FitHeight()
+        {
+            int lines = Math.Clamp(Line.GetLineCount(), 1, 3);
+            int logicalHeight = 47 + lines * 23;
+            var size = new Vector2I((int)(314 * Window.ContentScaleFactor),
+                (int)(logicalHeight * Window.ContentScaleFactor));
+            if (Window.Size != size) Window.Size = size;
+            surfaceStyle.SetCornerRadiusAll(logicalHeight / 2);
+        }
         public void Place(DesktopRect? rect, float opacity, Point? position = null)
         {
             Rect = rect;
             if (rect == null) { Hide(); return; }
+            FitHeight();
             var p = position ?? rect.Value.Min;
             var pos = new Vector2I((int)p.X, (int)p.Y);
             if (Window.Position != pos) Window.Position = pos;
@@ -59,7 +69,11 @@ internal sealed class ChatOverlay
                 Window.Show();
                 Click.Attach(Window);
                 // Clip the native hit region as well as the drawn corners.
-                float w = Window.Size.X, h = Window.Size.Y, r = 19 * Window.ContentScaleFactor;
+            }
+            if (hitRegionSize != Window.Size)
+            {
+                hitRegionSize = Window.Size;
+                float w = Window.Size.X, h = Window.Size.Y, r = h * .5f;
                 Window.MousePassthroughPolygon = [new(r, 0), new(w-r, 0), new(w, r), new(w, h-r),
                     new(w-r,h), new(r,h), new(0,h-r), new(0,r)];
             }
@@ -83,7 +97,12 @@ internal sealed class ChatOverlay
     bool complete, speaking, requestInput, lostFocus;
     int offset, characters;
     string target = "";
+    bool automaticBubble;
     public bool Editing => editor.Visible;
+    public bool FullyShown(string text) => target == text && !Revealing && front.Rect != null &&
+        front.Window.Visible && front.Surface.Modulate.A > .9f && front.Line.Text == text;
+    public event Action? CancelRequested;
+    public bool Revealing => target.Length > 0 && (offset < target.Length || delay > 0);
     public bool Visible => Editing || target != "" || front.Rect != null || old.Rect != null || requestInput;
     public bool Animating => requestInput || Editing || target != "" && (age < .25f || offset < target.Length || age > 9) || previousAge < 4.6f;
     public ChatOverlay(Node owner, Theme style, float dpi, Action<string> send)
@@ -100,10 +119,15 @@ internal sealed class ChatOverlay
         box.AddChild(Row(field, Button("发送", Submit, true)));
         Fill(editor, box);
         field.TextSubmitted += _ => Submit();
+        field.TextChanged += _ => CancelRequested?.Invoke();
         editor.FocusExited += () => lostFocus = true;
         editor.WindowInput += e =>
         {
-            if (e is InputEventKey { Pressed: true, Keycode: Key.Escape }) lostFocus = true;
+            if (e is InputEventKey { Pressed: true, Keycode: Key.Escape })
+            {
+                lostFocus = true;
+                CancelRequested?.Invoke();
+            }
         };
     }
 
@@ -116,7 +140,7 @@ internal sealed class ChatOverlay
         EndStream();
         var clean = new ReplyFilter();
         clean.Feed(value);
-        if (clean.VisibleText != "") Begin(clean.VisibleText, "你", false);
+        if (clean.VisibleText != "" && !SharingPolicy.Confidential(value)) Begin(clean.VisibleText, "你", false);
         send(value);
     }
     public void Invite()
@@ -127,6 +151,7 @@ internal sealed class ChatOverlay
     {
         front.Hide();
         old.Hide();
+        front.Line.Text = old.Line.Text = front.Glyph.Text = old.Glyph.Text = "";
         previousAge = 10;
         target = "";
         field.Clear();
@@ -137,6 +162,7 @@ internal sealed class ChatOverlay
     }
     public void Begin(string text, string who, bool reply)
     {
+        automaticBubble = false;
         if (front.Rect != null && front.Line.Text != "")
         {
             (old, front) = (front, old);
@@ -150,13 +176,22 @@ internal sealed class ChatOverlay
         front.Line.LinesSkipped = 0;
         front.Settle();
         age = delay = bounce = 0;
+        if (reply) delay = .16f;
         target = text;
         characters = 0;
         offset = reply ? 0 : text.Length;
         complete = !reply;
         speaking = reply;
     }
-    public void Receive(string text, bool final)
+    public void SilenceAutomatic()
+    {
+        if (!automaticBubble) return;
+        automaticBubble = speaking = false;
+        target = "";
+        front.Hide();
+        voice.Stop();
+    }
+    public void Receive(string text, bool final, bool automatic = false)
     {
         if (text == "")
         {
@@ -164,11 +199,22 @@ internal sealed class ChatOverlay
             return;
         }
         if (!speaking) Begin(text, "Liora", true);
+        automaticBubble = automatic;
         target = text;
         complete = final;
     }
     public void EndStream() { speaking = false; complete = true; }
     public void StopAudio() => voice.Stop();
+    public void CancelPlayback()
+    {
+        voice.Stop();
+        if (!Revealing) return;
+        target = front.Line.Text;
+        offset = target.Length;
+        delay = bounce = 0;
+        front.Settle();
+        EndStream();
+    }
 
     void Reveal(float dt, AiSettings settings)
     {
@@ -216,7 +262,7 @@ internal sealed class ChatOverlay
         if (front.Click.Clicked || old.Click.Clicked)
         {
             front.Click.Clicked = old.Click.Clicked = false;
-            requestInput = true;
+            requestInput = settings.Ready;
         }
         if (Editing && (lostFocus || outsidePress && !new Rect2I(editor.Position, editor.Size).HasPoint(DisplayServer.MouseGetPosition())))
             editor.Hide();
@@ -247,6 +293,7 @@ internal sealed class ChatOverlay
             Reveal(dt, settings);
             if (age >= 10) { target = ""; voice.Stop(); }
         }
+        front.FitHeight();
         var primary = target == "" ? null : BubbleLayout.Place(work, body, SizeOf(front.Window), gap, input);
         front.Place(primary, 1 - Mathf.SmoothStep(9, 10, age));
         if (previousAge < 4.6f && start is { } from && primary != null)

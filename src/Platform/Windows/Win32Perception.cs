@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -31,6 +32,15 @@ public sealed partial class Win32DwmBridge
         own = !IsExternal(foreground);
         var active = own ? previous : foreground;
         bool uncertain = own;
+        GuiInfo focus = new() { Size = Marshal.SizeOf<GuiInfo>() };
+        if (!GetGUIThreadInfo(0, ref focus) || focus.Active != foreground || focus.Focus == 0) uncertain = true;
+        else
+        {
+            string control = ClassOf(focus.Focus);
+            long style = GetWindowLongPtrW(focus.Focus, -16).ToInt64();
+            if (control.Length == 0 || style == 0 || SharingPolicy.PasswordControl(control, style))
+                uncertain = true;
+        }
         List<WindowLabel> windows = [];
         var title = new StringBuilder(4096);
         bool scanned = EnumWindows((h, _) =>
@@ -50,10 +60,13 @@ public sealed partial class Win32DwmBridge
             var text = title.ToString();
             if (Perception.Sensitive(text)) { uncertain = true; return true; }
             if (h != active && (n == 0 || ClassOf(h) is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")) return true;
-            windows.Add(new(h, pid, text, ProcessName(pid)));
+            string process = ProcessName(pid);
+            if (process.Length == 0 || Perception.Sensitive(process)) { uncertain = true; return true; }
+            windows.Add(new(h, pid, text, process));
             return true;
         }, 0);
-        return Perception.Describe(DateTime.Now, pose, active, windows.ToArray(), uncertain || !scanned);
+        return Perception.Describe(DateTime.Now, pose, active, windows.ToArray(),
+            uncertain || !scanned || foreground != GetForegroundWindow());
     }
 
     // Runs on a worker. Do not enumerate the mutable DWM physics collections here.
@@ -71,7 +84,8 @@ public sealed partial class Win32DwmBridge
             }
             Guard();
             var info = Describe(pose, previous, out bool own);
-            if (!vision || dpi == 0 || own || info.Private) return (info, null);
+            if (dpi == 0 || own || info.Private) return (info with { Private = true }, null);
+            if (!vision) return (info, null);
             var monitor = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
             if (!GetMonitorInfoW(MonitorFromWindow(info.Active, 2), ref monitor)) return (info, null);
             Guard();
@@ -79,7 +93,8 @@ public sealed partial class Win32DwmBridge
             catch { return (info, null); }
             Guard();
             var after = Describe(pose, previous, out _);
-            if (after.Private || after.Active != info.Active) return (after, null);
+            if (after.Private || after.Active != info.Active || !after.Windows.SequenceEqual(info.Windows))
+                return (after with { Private = true }, null);
             var image = frame;
             frame = null;
             return (after, image);

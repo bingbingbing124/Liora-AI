@@ -19,6 +19,7 @@ public sealed class TailBrain
         next = 6 + 6 * random.NextSingle();
     }
     float wag;
+    public void StopHappy() => wag = 0;
     public void Happy() => wag = 2.2f;
     public void Advance(float dt, bool relaxed)
     {
@@ -39,7 +40,7 @@ public sealed class TailBrain
         float down = .38f + .55f * MathF.Sin(MathF.PI * u) - .52f * MotionDynamics.Smooth((u - .66f) / .34f);
         return new(0, -MathF.Sin(down), -MathF.Cos(down));
     }
-    public Vector3 Direction(float u, float relaxed, float hang)
+    public Vector3 Direction(float u, float relaxed, float hang, float delight = 0, float wary = 0)
     {
         var aim = Neutral(u);
         float phase = MathF.Tau * clock / Period;
@@ -56,6 +57,12 @@ public sealed class TailBrain
                 _ => 2.35f * MotionDynamics.Smooth((u - .46f) / .54f)
             };
             aim = Vector3.Transform(aim, Quaternion.CreateFromAxisAngle(Vector3.UnitX, envelope * curl));
+        }
+        if (wag <= 0)
+        {
+            aim.X *= 1 - .72f * wary;
+            aim.X += delight * .42f * MathF.Sin(phase * 3 - u * 4);
+            aim.Y += u * (.31f * delight - .19f * wary);
         }
         if (wag > 0)
         {

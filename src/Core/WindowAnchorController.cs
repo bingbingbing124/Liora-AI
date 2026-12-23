@@ -7,6 +7,7 @@ namespace DesktopPet.Core;
 public sealed class WindowAnchorController
 {
     DesktopRect frame;
+    uint process;
     Vector2 uv;
     float sinceMove;
     public nint Handle { get; private set; }
@@ -17,6 +18,7 @@ public sealed class WindowAnchorController
     {
         Clear();
         Handle = window.Handle;
+        process = window.ProcessId;
         frame = window.Bounds;
         SetContact(contact);
     }
@@ -30,7 +32,7 @@ public sealed class WindowAnchorController
     public bool Follow(DesktopTopology world, float dt, float detachThreshold)
     {
         var window = Array.Find(world.Windows, w => w.Handle == Handle);
-        if (window.Handle == 0) return false;
+        if (window.Handle == 0 || window.ProcessId != process) return false;
         var previous = Contact;
         frame = window.Bounds;
         var delta = Contact - previous;

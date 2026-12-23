@@ -22,7 +22,7 @@ namespace DesktopPet.Tests;
 
 public class AiTests
 {
-    static readonly AiSettings Settings = new() { Enabled = true, BaseUrl = "https://relay.invalid", Model = "desk", Key = "dummy-local-value" };
+    static readonly AiSettings Settings = new() { Enabled = true, Titles = true, Vision = true, BaseUrl = "https://relay.invalid", Model = "desk", Key = "dummy-local-value" };
     static Perception Seen => Perception.Describe(new(2026, 12, 18, 1, 2, 3), "坐在窗框", 51,
         [new(50, 12, "项目 - Code", "code"), new(51, 13, "文稿", "editor")]);
     [Theory]

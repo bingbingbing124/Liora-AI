@@ -11,6 +11,13 @@ public sealed class CompanionProfile
     readonly string? recipePath, memoryPath;
     public BehaviorRecipe Recipe { get; private set; }
     public PetMemory Memory { get; private set; }
+    public event Action? HistoryReset;
+    public bool ResetHistory(DateTimeOffset now)
+    {
+        if (!Update(Memory.Reset(now), now)) return false;
+        HistoryReset?.Invoke();
+        return true;
+    }
     public string Warning { get; private set; } = "";
 
     public CompanionProfile(string? directory, DateTimeOffset now, string prompt = "")
@@ -93,7 +100,8 @@ public sealed class CompanionProfile
         Memory = next;
         return true;
     }
-    public void Record(Interaction kind, DateTimeOffset now) => Update(Memory.Record(kind, now), now);
+    public void Record(Interaction kind, DateTimeOffset now) =>
+        Update(Memory.Record(kind, now) with { RecentGrabShakeEvents = [] }, now);
     public void ExpireEvents(DateTimeOffset now)
     {
         if (Memory.RecentGrabShakeEvents.Length == 0) return;

@@ -30,6 +30,7 @@ public sealed partial class Win32DwmBridge : IDesktopPlatformBridge
     double nextScan;
     public float DpiScale => host.DpiScale;
     public bool TryRead(out PointerEdge edge) => host.TryRead(out edge);
+    public string[]? TakeDrop() => host.TakeDrop();
     public void Move(Vector2 physicalOrigin) => host.Move(physicalOrigin);
     public void Clip(VisibleRegion region) => host.Clip(region);
     public void Show(bool visible) => host.Show(visible);

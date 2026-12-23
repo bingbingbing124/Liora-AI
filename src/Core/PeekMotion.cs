@@ -42,11 +42,14 @@ public sealed partial class PetMotion
             ? new Vector2(.122f * sign, 0)
             : new Vector2(0, .048f + .071f * sign * PeekSide));
     }
-    public bool TogglePeek(nint avoidForeground = 0)
+    public bool CanPeekHere() => CanResize && desktop != null &&
+        PeekPlanner.Nearest(desktop, Center, StandHeight, half.X, anchor.Handle) != null;
+    public bool TogglePeek(nint avoidForeground = 0, bool appOnly = false)
     {
         if (PeekHandle != 0) { ExitPeek(Travel.Stand); return true; }
         if (!CanResize || desktop == null ||
-            PeekPlanner.Nearest(desktop, Center, StandHeight, half.X, anchor.Handle, avoidForeground) is not { } target) return false;
+            PeekPlanner.Nearest(desktop, Center, StandHeight, half.X, anchor.Handle, avoidForeground) is not { } target ||
+            appOnly && target.Window.Bar != BarEdge.None) return false;
         site = target;
         var stage = site.Staging(StandHeight);
         approachStart = Center;
@@ -109,7 +112,7 @@ public sealed partial class PetMotion
     bool ApproachPeek(float dt)
     {
         var w = Array.Find(desktop!.Windows, item => item.Handle == PeekHandle);
-        if (w.Handle == 0 || w.Bounds != site.Window.Bounds ||
+        if (w.Handle == 0 || w.ProcessId != site.Window.ProcessId || w.Bounds != site.Window.Bounds ||
             !PeekPlanner.Exposed(desktop, PeekHandle, PeekSide, site.Point, StandHeight))
         {
             ExitPeek(Travel.Stand);

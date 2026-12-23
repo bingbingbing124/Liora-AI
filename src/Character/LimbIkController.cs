@@ -220,6 +220,24 @@ internal sealed partial class LimbIkController
         pose.Orient(l.End, rig.GlobalBasis.Orthonormalized().Transposed() * flat * rig.GetBoneGlobalRest(l.End).Basis, weight);
     }
 
+    // Read the solved tip. Move only the free wrist and leave the tail solver in control.
+    public bool TailReached { get; private set; }
+    public void ReachTail(PetMotion body, float seated)
+    {
+        TailReached = false;
+        if (body.TailReach <= 0 || seated < .9f || body.Dragging || tail.Length == 0) return;
+        var arm = limbs.Find(l => !l.Leg && !l.Left);
+        if (arm.A == arm.B) return;
+        var tip = rig.ToGlobal(rig.GetBoneGlobalPose(tail[^1]) * tailEnd);
+        var shoulder = World(arm.A);
+        var delta = tip - shoulder;
+        float reach = Reach(arm);
+        if (!delta.IsFinite() || reach <= 0 || delta.X > 0 || delta.Length() < .25f * reach) return;
+        // Leave room for fingers. Unreachable tips get a shorter reaching gesture.
+        var goal = shoulder + delta.Normalized() * Math.Clamp(delta.Length() - size * .055f, .32f * reach, .90f * reach);
+        Solve(arm, goal, LocalAxis(new Vector3(-.7f, -.45f, -.2f)), body.TailReach * seated);
+        TailReached = World(arm.End).IsFinite() && World(arm.End).DistanceTo(shoulder) <= reach * 1.01f;
+    }
     public void Capture(PetMotion body)
     {
         picks.Clear();

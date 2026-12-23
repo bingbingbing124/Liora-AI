@@ -27,6 +27,7 @@ public interface IDesktopPlatformBridge : IDisposable
     void StopTug();
     void PassThrough(bool enabled);
     bool TryRead(out PointerEdge edge);
+    string[]? TakeDrop() => null;
     void Move(Vector2 physicalOrigin);
     void Clip(VisibleRegion region);
     void Show(bool visible);

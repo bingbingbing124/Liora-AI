@@ -17,7 +17,7 @@ internal sealed class AnimationGraph
     public string Playing => tree.Get("parameters/Choose/current_state").AsString();
     public string WalkClip => clips.GetValueOrDefault("Walk", clips["Idle"]);
     public string SeatClip => clips.GetValueOrDefault("SitRest", clips["Idle"]);
-    public bool Waving => Playing == clips["Wave"];
+    public PerformancePlayer Performances { get; }
     public bool NativeRun => clips.ContainsKey("Run");
     public bool NativeClimb { get; private set; }
     public bool NativeFlight { get; private set; }
@@ -31,6 +31,9 @@ internal sealed class AnimationGraph
         var available = player.GetAnimationList();
         GD.Print($"AnimationPlayer {player.GetPath()}: {string.Join(", ", available)}");
         clips = new(profile.Clips);
+        foreach (var item in ActionCatalog.All)
+            if (clips.TryGetValue(item.Clip, out var optional) && !player.HasAnimation(optional)) clips.Remove(item.Clip);
+        Performances = new(player, rig, profile, joints, yaw);
         RigInspector.BindMotionClips(clips, available);
         if (!clips.ContainsKey("LieSleep") && available.Contains("Sleep")) clips["LieSleep"] = "Sleep";
         if (!NativeRun)

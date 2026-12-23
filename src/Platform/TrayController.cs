@@ -20,6 +20,7 @@ public partial class TrayController : StatusIndicator
     readonly PopupMenu system = new() { PreferNativeMenu = true };
     readonly PopupMenu sizes = new() { PreferNativeMenu = true };
     readonly PopupMenu personality = new() { PreferNativeMenu = true };
+    readonly PopupMenu previews = new() { PreferNativeMenu = true };
     readonly PopupMenu tests = new() { PreferNativeMenu = true };
     readonly PopupMenu resistance = new() { PreferNativeMenu = true };
     const int ActionsMenu = 60, BehaviorMenu = 61, CompanionMenu = 62, SystemMenu = 63;
@@ -32,8 +33,11 @@ public partial class TrayController : StatusIndicator
     public PersonalityMode Personality { get; private set; }
     public bool MischiefEnabled { get; private set; }
     public bool Autonomous { get; private set; }
+    public bool Quiet { get; private set; }
     public event Action? Changed;
     public event Action? SettingsRequested, ChatRequested, VolumeRequested, MuteRequested;
+    public event Action? CancelRequested;
+    public event Action? ShareRequested, KeepsakesRequested, JournalRequested;
     static void Check(PopupMenu menu, int id, bool value) => menu.SetItemChecked(menu.GetItemIndex(id), value);
     static void Label(PopupMenu menu, int id, string text) => menu.SetItemText(menu.GetItemIndex(id), text);
     public void ShowSound(int percent, bool mute)
@@ -49,7 +53,7 @@ public partial class TrayController : StatusIndicator
         Label(behavior, 34, "拔河阻力 · " + resistance.GetItemText((int)strength));
     }
     public void Setup(IDesktopPlatformBridge platform, Action recall, Action<Travel> choose,
-        Action<DesktopAction> act, Action<float> scale, PetState state)
+        Action<DesktopAction> act, Action<Core.Performance?> preview, Action<float> scale, PetState state)
     {
         var image = Image.CreateEmpty(32, 32, false, Image.Format.Rgba8);
         image.Fill(Colors.Transparent);
@@ -83,6 +87,15 @@ public partial class TrayController : StatusIndicator
         actions.AddItem("追到指针 / 起跳飞扑（2 秒后）", 22);
         actions.AddItem("躲到边框后探头 / 起身", 23);
         actions.AddSeparator();
+        actions.AddSubmenuNodeItem("动作预览", previews, 35);
+        for (int i = 0; i < ActionCatalog.All.Count; i++) previews.AddItem(ActionCatalog.All[i].Label, i);
+        previews.AddSeparator();
+        previews.AddItem("停止表演", 99);
+        previews.IdPressed += id =>
+        {
+            if (id == 99) preview(null);
+            else if (id >= 0 && id < ActionCatalog.All.Count) preview(ActionCatalog.All[(int)id]);
+        };
         actions.AddSubmenuNodeItem("快捷测试（2 秒后）", tests, 33);
         tests.AddItem("测试：抓鼠标荡秋千（2 秒后）", 4);
         tests.AddItem("测试：拔河拽慢鼠标（真实强阻力，2 秒后）", 5);
@@ -100,12 +113,15 @@ public partial class TrayController : StatusIndicator
 
         // 互动与性格: behavior switches, personality and tug strength.
         Autonomous = state.Autonomous;
+        Quiet = state.Quiet;
         InteractionEnabled = state.InteractionEnabled;
         WindowsEnabled = state.WindowsEnabled;
         MischiefEnabled = state.MischiefEnabled;
         Personality = state.Personality;
         platform.PassThrough(!InteractionEnabled);
         behavior.AddCheckItem("自主行动", 30);
+        behavior.AddCheckItem("安静陪伴模式", 36);
+        Check(behavior, 36, Quiet);
         behavior.AddCheckItem("允许鼠标交互", 2);
         behavior.AddCheckItem("允许窗口互动", 10);
         behavior.AddCheckItem("允许调皮互动（抓鼠标 / 推窗口）", 32);
@@ -138,6 +154,10 @@ public partial class TrayController : StatusIndicator
 
         // AI 陪伴
         companion.AddItem("呼出聊天气泡", 41);
+        companion.AddItem("投喂文字或图片…", 45);
+        companion.AddItem("情景记忆与牵挂…", 46);
+        companion.AddItem("观察手记与习惯…", 47);
+        companion.AddItem("停止 AI 回复、动作与氛围", 44);
         companion.AddItem("气泡音量...", 42);
         companion.AddCheckItem("气泡静音", 43);
         companion.AddSeparator();
@@ -176,7 +196,7 @@ public partial class TrayController : StatusIndicator
             switch (id)
             {
                 case 0: Show(Hidden); break;
-                case 1: SelectTravel(0); recall(); Show(true); break;
+                case 1: recall(); Show(true); break;
                 case 2:
                     InteractionEnabled = !InteractionEnabled;
                     Check(behavior, 2, InteractionEnabled);
@@ -200,6 +220,10 @@ public partial class TrayController : StatusIndicator
                     Autonomous = !Autonomous;
                     Check(behavior, 30, Autonomous);
                     break;
+                case 36:
+                    Quiet = !Quiet;
+                    Check(behavior, 36, Quiet);
+                    break;
                 case 32:
                     MischiefEnabled = !MischiefEnabled;
                     Check(behavior, 32, MischiefEnabled);
@@ -208,11 +232,15 @@ public partial class TrayController : StatusIndicator
                 case 41: ChatRequested?.Invoke(); return;
                 case 42: VolumeRequested?.Invoke(); return;
                 case 43: MuteRequested?.Invoke(); return;
+                case 44: CancelRequested?.Invoke(); return;
+                case 45: ShareRequested?.Invoke(); return;
+                case 46: KeepsakesRequested?.Invoke(); return;
+                case 47: JournalRequested?.Invoke(); return;
                 case 9: platform.StopTug(); GetTree().Quit(); return;
                 default: return;
             }
             SyncTests();
-            if (id is 0 or 2 or 4 or 5 or 6 or 8 or 10 or 30 or 32) Changed?.Invoke();
+            if (id is 0 or 2 or 4 or 5 or 6 or 8 or 10 or 30 or 32 or 36) Changed?.Invoke();
         }
         // Each menu emits IdPressed only for its own items.
         foreach (var menu in new[] { popup, actions, behavior, companion, system }) menu.IdPressed += Dispatch;

@@ -26,11 +26,12 @@ public partial class Main
     nint focused;
     bool mouseTransparent, automaticPlay, testTug;
     double autoPounceUntil;
+    double nextGreeting;
     (BaseState State, OverrideState Physics)? lastPose;
 
     static bool DisplaysChanged(DesktopSnapshot a, DesktopSnapshot b) =>
         a.Monitors.Length != b.Monitors.Length || a.Monitors.Any(m =>
-            !b.Monitors.Any(n => m.Device == n.Device && n.Bounds == m.Bounds && n.DpiScale == m.DpiScale));
+            !b.Monitors.Any(n => m.Device == n.Device && n.Bounds == m.Bounds && n.DpiScale == m.DpiScale && n.Primary == m.Primary));
 
     void SaveState()
     {
@@ -42,7 +43,7 @@ public partial class Main
                 Position = body.SavePosition() ?? state.Position, UserScale = scale.Applied,
                 Tug = tray.Strength, Personality = tray.Personality, Performance = tray.Performance, Autonomous = tray.Autonomous,
                 StartWithWindows = platform!.StartWithWindows, MischiefEnabled = tray.MischiefEnabled,
-                WindowsEnabled = tray.WindowsEnabled, InteractionEnabled = tray.InteractionEnabled
+                WindowsEnabled = tray.WindowsEnabled, InteractionEnabled = tray.InteractionEnabled, Quiet = tray.Quiet
             };
             if (next != state || !System.IO.File.Exists(statePath) || nextSave == 0) next.Save(statePath);
             state = next;
@@ -52,8 +53,11 @@ public partial class Main
     void PreferencesChanged()
     {
         brain.Mode = tray!.Personality;
+        if (tray.Quiet) SilenceAutonomy();
+        if (!tray.WindowsEnabled && director.Story?.NeedsWindow == true) director.Interrupt("窗口互动已关闭");
         if (!tray.Autonomous && state.Autonomous)
         {
+            if (director.Current?.Source == ActionSource.Autonomous) director.Interrupt("关闭自主");
             if (automaticPlay) CancelPlay();
             if (autoPeekUntil != 0 || !body.Navigating && body.Habit == Habit.None) body.Choose(Travel.Stand);
             autoPeekUntil = 0;
@@ -61,7 +65,11 @@ public partial class Main
         bool off = !tray.MischiefEnabled || tray.Hidden;
         bool noPush = off || !tray.WindowsEnabled;
         bool noCatch = off || !tray.InteractionEnabled;
-        if (body.Game == Intent.Push ? noPush : noCatch) CancelPlay();
+        if (body.Game == Intent.Push ? noPush : noCatch)
+        {
+            if (body.Busy) director.Interrupt("互动已关闭");
+            CancelPlay();
+        }
         if (noPush && pendingAction == DesktopAction.Push ||
             noCatch && pendingAction is DesktopAction.Latch or DesktopAction.Tug) pendingAction = null;
         SaveState();
@@ -69,6 +77,7 @@ public partial class Main
     void ManualChoice()
     {
         ai?.Manual();
+        director.Interrupt("手动选择");
         pendingAction = null;
         autoPeekUntil = 0;
         CancelPlay();
@@ -79,7 +88,19 @@ public partial class Main
     void React(Gesture g)
     {
         if (g == Gesture.None) return;
-        animation.React(g);
+        interactions.Touch(g);
+        if (ActionCatalog.Reaction(g) is { } reaction)
+        {
+            if (!touch.Pressed && !body.Dragging)
+            {
+                ai?.Manual();
+                director.Interrupt("触摸");
+                resumeAfterPoke = body.Mode;
+                if (body.CanResize && body.Habit == Habit.None && animation.ClipLength(reaction) > 0) body.Choose(Travel.Stand);
+                director.Start(reaction.Id, ActionSource.Touch, Time.GetTicksUsec() / 1e6, body);
+            }
+        }
+        else animation.React(g);
         brain.Interacted();
         events.Publish(new Touched(g));
     }
@@ -115,6 +136,7 @@ public partial class Main
     }
     bool Perform(Intent intent, Point cursor, bool automatic, bool aiRequest = false)
     {
+        if (aiRequest && intent is Intent.Push or Intent.Tug) return Refuse("模型无此权限", "model denied", true);
         refusal = refusalDetail = "";
         refusalFinal = false;
         switch (intent)
@@ -126,7 +148,7 @@ public partial class Main
             case Intent.Rest: body.Choose(Travel.Sit); break;
             case Intent.Taskbar: if (!body.GoTo(body.Center, true)) return false; break;
             case Intent.Pounce:
-                if (!body.ChasePointer(cursor, desktopCenter.Y - animation.Head.Y)) return false;
+                if (!body.ChasePointer(cursor, desktopCenter.Y - animation.Head.Y, visualOnly: true)) return false;
                 autoPounceUntil = Time.GetTicksUsec() / 1e6 + 6;
                 break;
             case Intent.Explore:
@@ -161,14 +183,7 @@ public partial class Main
                     var world = DesktopTopologyBuilder.Build(snapshot!);
                     var plan = PushPlan.Find(world, body.Center * dpi, automatic ? null : cursor * dpi,
                         body.HalfHeight * 2 * dpi, Random.Shared.Next(80, 161), automatic ? input.Foreground : 0);
-                    // A maximized foreground window may be braced against. This
-                    // animation never authorizes moving the foreground app.
-                    if (plan == null && aiRequest && world.Windows.Any(w => w.Handle == input.Foreground && w.Maximized))
-                    {
-                        var brace = PushPlan.Find(world, body.Center * dpi, null, body.HalfHeight * 2 * dpi, 80);
-                        if (brace is { Inside: true, Window.Maximized: true }) plan = brace;
-                    }
-                    if (plan == null) return Refuse("指针处没有可推的普通浮窗（需侧边露出、两侧留空、未最大化）",
+                    if (plan == null || automatic && plan.Value.Inside) return Refuse("指针处没有可推的普通浮窗（需侧边露出、两侧留空、未最大化）",
                         "no push plan: " + PushPlan.Explain(world, automatic ? null : cursor * dpi));
                     if (!body.StartPlay(intent, plan.Value.Contact(0) / dpi, 0, plan.Value.Sign))
                         return Refuse("角色正忙", "StartPlay refused: " + body.ResizeBlocker);
@@ -208,16 +223,26 @@ public partial class Main
             {
                 platform.StopTug();
                 body.ReleasePlay(measuredVelocity: body.CursorHeld && platform.HoldReleased ? platform.HoldVelocity / dpi : null);
+                if (cancelInput || touch.Pressed || !tray.MischiefEnabled) director.Interrupt("用户或安全中止");
                 ClearPlayInput();
                 manualUntil = Math.Max(manualUntil, now + 4);
             }
             else if (body.Game == Intent.Push && push != null && body.Play != PlayPhase.Pant)
             {
                 var current = platform.ReadPushTarget(push.Plan.Window.Handle) ?? default;
-                if (automaticPlay && current.Handle == input.Foreground && !push.Plan.Inside) { CancelPlay(); return; }
+                if (automaticPlay && current.Handle == input.Foreground && !push.Plan.Inside)
+                { director.Interrupt("目标已前置"); CancelPlay(); return; }
                 var result = push.Advance(current, body.Play == PlayPhase.Push ? body.PlayTime : 0, now, platform.TryPush);
-                if (result == PushResult.Lost) CancelPlay();
-                else body.TrackPlay(push.Plan.Contact(push.Actual) / dpi, result == PushResult.Moved || MathF.Abs(push.Actual) >= 3);
+                if (result == PushResult.Lost)
+                {
+                    director.Finish(director.Owner, ActionResult.TargetLost, "推窗目标失效");
+                    CancelPlay();
+                }
+                else if (director.Story?.Kind == StoryKind.Push && !push.Accepted &&
+                    (result == PushResult.Blocked || push.Requested > 0))
+                    director.Finish(director.Owner, ActionResult.Denied, "平台未受理");
+                else body.TrackPlay(push.Plan.Contact(push.Actual) / dpi,
+                    result == PushResult.Moved || MathF.Abs(push.Actual) >= 3, push.Accepted);
             }
             else if (body.Game is Intent.Latch or Intent.Tug) body.TrackPlay(cursor);
         }
@@ -230,6 +255,8 @@ public partial class Main
             !input.Cancel && !touch.Pressed && !runtimeProbe && body.TryCatchPointer(cursor,
                 animation.Fingertips.Left, animation.Fingertips.Right, Random.Shared.NextSingle()))
         {
+            director.Interrupt("接住指针");
+            director.Start(ActionCatalog.Name(body.Game), ActionSource.Tray, now, body, () => true);
             platform.PassThrough(true);
             mouseTransparent = true;
             brain.Cooldown(body.Game);
@@ -248,19 +275,29 @@ public partial class Main
             thoughtBudget -= UtilityBrain.Period;
             float speed = brain.Ticks == 0 ? 0 : Point.Distance(cursor, previousSample) * 10;
             previousSample = cursor;
-            bool available = ai?.Actions.Locked(now) != true && tray.Autonomous && now >= manualUntil && pendingAction == null && !touch.Pressed &&
+            bool available = !Quiet && ai?.Focused != true && director.Current == null && ai?.Actions.Locked(now) != true && ai?.UserBusy != true &&
+                tray.Autonomous && now >= manualUntil && pendingAction == null && !touch.Pressed &&
                 !input.Button && !input.Escape && body.CanResize && body.Habit == Habit.None && !animation.Active;
             bool near = fromHead.Length() < body.HalfHeight * 1.03f;
             bool mischief = available && !runtimeProbe && !input.Cancel && tray.MischiefEnabled;
             bool visit = available && tray.WindowsEnabled && body.VisitTarget(focused, false) != null;
-            var weights = ai?.EffectiveWeights ?? Weights.Neutral;
-            body.GrabResistance = weights.Mischief;
+            var weights = emotion.WeightsFor(localProfile?.Recipe ?? defaultRecipe, localProfile?.Memory, localTime, body.Preferences);
+            if (ai?.Running == true) weights = ai.Mood.Bias(weights, now, Quiet);
+            // Do not retune a pendulum midway through the user's gesture.
+            if (!body.Dragging) body.GrabResistance = weights.Mischief;
             var action = brain.Tick(new(input.Idle, speed, near, available, body.Moving, body.DeepSleep,
                 body.NearEdge, body.Elevated, visit, visit && body.VisitTarget(focused, true) != null,
-                tray.WindowsEnabled && snapshot!.Windows.Any(w => w.Bar == BarEdge.None),
+                tray.WindowsEnabled,
                 mischief && tray.WindowsEnabled, mischief && tray.InteractionEnabled && body.HasCursorRoom(cursor, Intent.Latch),
-                now < focusUntil), weights);
-            if (action != Intent.None) Perform(action, cursor, true);
+                now < focusUntil), weights, ai?.Mood.Active(now, Quiet) == Core.Ai.Atmosphere.Sleepy ? 1 : emotion.Night, emotion.Current.Reserved);
+            if (action == Intent.None) continue;
+            if (!runtimeProbe && TryStory(action, now, cursor)) continue;
+            if (action == Intent.Stand && near && !emotion.Current.Reserved && body.Mode == Travel.Stand && !input.Cancel &&
+                now >= nextGreeting && animation.ClipLength(ActionCatalog.Wave) > 0)
+            {
+                if (director.Start(ActionCatalog.Wave.Id, ActionSource.Autonomous, now, body)) nextGreeting = now + 90;
+            }
+            else director.Start(ActionCatalog.Name(action), ActionSource.Autonomous, now, body, () => Perform(action, cursor, true));
         }
     }
     void AfterStep(double now)
@@ -293,7 +330,7 @@ public partial class Main
     }
     void ScheduleFrame(double now)
     {
-        bool active = ai?.Animating == true || body.Moving || body.Busy || body.Recovery > 0 || body.Surprised || animation.Active ||
+        bool active = ai?.Animating == true || director.Story != null || body.Moving || body.Busy || body.Recovery > 0 || body.Surprised || animation.Active ||
             body.Habit != Habit.None && !body.DeepSleep || touch.Pressed || pendingAction.HasValue || scale.Due(now);
         int fps = scheduler.Evaluate(now, false, active, body.DeepSleep, tray!.Performance);
         if (Engine.MaxFps != fps) Engine.MaxFps = fps;

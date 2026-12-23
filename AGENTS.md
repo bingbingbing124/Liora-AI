@@ -1,4 +1,12 @@
-# AGENTS.md — Original 3D Desktop Pet Architecture & Engineering Specification
+# AGENTS.md — Liora 桌宠工程约定
+
+## 当前版本与开发顺序
+
+- 默认用中文协作。以 v0.2.0（`5688730`）为兼容基线。先读 [PROGRESS.md](PROGRESS.md) 的最新交接和 [v0.3.0 开发方案](docs/v0.3.0/README.md)，再核对当前代码、工作区及用户本轮授权。旧版外部 SPEC、投喂卡和 `CODEX_PROMPTS/` 仅供历史参考。
+- v0.3.0 按阶段 0–7 逐段开展。每次只执行用户授权的阶段。每阶段记录改动、验证证据、未测项、回退方式和下一步，汇报后等待用户确认。仅整理文档不触发构建、导入、运行或下一阶段。
+- 维持离线生活能力。保留现有可选 AI 聊天、配置、人设和手写纸条。模型只提议角色行为，本地复核可用动作、目标、有效期与授权。模型不能直接写鼠标、推真实窗口或指定任意坐标、句柄、文件及系统命令。用户输入与安全中止优先。
+- 新增隐私能力须明确授权。测试使用隔离数据和模拟服务，保护真实存档、密钥和已发布文件。禁止把敏感内容写入日志或测试证据。修改产品边界、现有隐私设置含义或旧功能前先说明影响。未经用户要求不提交、不发布。
+- 下文保留 M1–M4 的工程约束。当前工具链为 Godot 4.7.2 .NET、.NET 8、GL Compatibility。用实际源码和 [验收计划](docs/v0.3.0/验收计划.md) 核对现状，旧里程碑描述不能充当实测结果。
 
 You are a Principal 3D Engine & Windows Systems Architect working inside this repository. We are building an original, production-grade 3D Desktop Pet application for Windows 10/11 using **Godot 4.3+ (.NET 8 / C#)** with native Win32/DWM P/Invoke integration.
 
@@ -11,7 +19,7 @@ You are a Principal 3D Engine & Windows Systems Architect working inside this re
    - Include an automatic startup/CLI rig inspector (`src/Character/RigInspector.cs`) that scans any `.glb` in `assets/character/`, dumps every bone path, rest-pose forward axis, mesh AABB, morph target track, and animation clip name/duration to `config/rig_dump.json`, and generates a sensible default `config/rig_profile.json` if one does not exist yet.
 2. **Current Product Scope**:
    - Prioritize **lifelike physical presence, 3-layer HFSM animation blending, skeletal micro-motions, IK limb contact, and deep real-desktop window/taskbar physics & 2.5D depth occlusion**.
-   - Do NOT implement LLM chat windows, speech recognition, or heavy background servers right now. Only expose a clean interface `ICompanionEventBus` (`src/Core/Events/ICompanionEventBus.cs`) so stats, feeding, and AI dialogue processes can subscribe later without touching rendering or physics code.
+   - Extend the existing optional chat and settings in `src/Companion/` and the client in `src/Core/Ai/` within the approved phase. Reuse `ICompanionEventBus` (`src/Core/Events/ICompanionEventBus.cs`) for local interaction outcomes. Keep rendering and physics independent of network access. Speech recognition and heavy background servers remain out of scope.
 3. **Fixed-Size Sliding Viewport (CRITICAL DWM Rule)**:
    - **NEVER dynamically resize the OS window width/height mid-jump, mid-drag, or mid-animation** (resizing a transparent Direct3D/OpenGL swapchain under Windows DWM causes buffer recreation stutter and flicker).
    - Keep a **fixed-size compact transparent OS window** (default `420x420` logical pixels scaled by monitor DPI, configurable in `config/app_settings.json` with generous padding for drag swing and jump squash).
@@ -94,9 +102,9 @@ Isolate all OS-specific calls behind `IDesktopPlatformBridge` so 90% of the engi
   - `10 FPS`: Deep sleep state.
   - `0 FPS`: Hidden (tray hide, screen lock, or fullscreen game auto-hide).
 
-## 3. Milestone Delivery Protocol
+## 3. v0.3.0 交付与 M1–M4 回归范围
 
-Always develop and verify one milestone at a time. Run `dotnet build` and `dotnet test` (and `godot --headless --import --quit` if Godot CLI is installed in `PATH`) before declaring any milestone ready:
+每个编码阶段运行 `dotnet build`、`dotnet test` 和 `godot --headless --import --quit`。没有全局 Godot 命令时使用 `.\tools\Godot\godot.cmd`。按改动补充相关探针及 Windows 实测，注明失败和未验证项。以下旧里程碑均纳入回归范围。
 
 - **Milestone 1**: Asset rig scan (`RigInspector` -> `config/rig_profile.json`), Godot `.csproj` & `project.godot` transparent non-activating fixed `420x420` window, polygon click-through, system tray, 3-layer HFSM + `AnimationTree`, procedural breathing/blinking/cursor `LookAt`, pendulum drag, 100ms velocity throw/bounce, and spring-squash landing on the primary taskbar floor.
 - **Milestone 2**: `Win32DwmBridge` (`SetWinEventHook` + 3 Hz reconciliation + `DWMWA_EXTENDED_FRAME_BOUNDS` + `DWMWA_CLOAKED` filter + `PerMonitorV2` multi-monitor & taskbar detection + smart fullscreen game auto-hide), xUnit-tested `IntervalSubtractor`, visible window top walking/sitting, vertical window-edge climbing, full X/Y window-drag anchor follow, and window-close/shake gravity fall.

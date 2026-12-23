@@ -49,6 +49,11 @@ public sealed class UtilityBrain
         nextCatch = Math.Max(nextCatch, Ticks + graceTicks);
         still = 0;
     }
+    public void RecoverEnergy(float saved, double seconds)
+    {
+        if (saved is >= 0 and <= 1 && double.IsFinite(seconds) && seconds >= 0)
+            Energy = float.Lerp(saved, .85f, (float)(1 - Math.Exp(-seconds / 3600)));
+    }
     public void Cooldown(Intent action)
     {
         nextChoice = Ticks + 65;
@@ -58,7 +63,7 @@ public sealed class UtilityBrain
     }
 
     // One 100 ms step. No wall clock, window handles or platform RNG.
-    public Intent Tick(Observation o, Weights? weights = null)
+    public Intent Tick(Observation o, Weights? weights = null, float night = 0, bool reserved = false)
     {
         var w = weights ?? Weights.Neutral;
         Ticks++;
@@ -73,7 +78,7 @@ public sealed class UtilityBrain
             (o.JustFocused ? .6f : 0), 0, 1), .12f);
         Activity = float.Lerp(Activity, (.3f + .7f * Energy) * play * (quiet ? .38f : 1), .09f);
         Sleepiness = Math.Clamp((1 - Energy) * .56f + Math.Clamp((o.IdleSeconds - 75) / 220, 0, 1) *
-            (.54f + Traits.NapPreference * .25f), 0, 1);
+            (.54f + Traits.NapPreference * .25f) + .23f * night, 0, 1);
         still = o.Near && o.PointerSpeed < 5 ? Math.Min(500, still + 1) : 0;
         bool pass = o.Near && o.PointerSpeed is > 85 and < 1450;
         bool arrive = pass && !passing;
@@ -81,7 +86,7 @@ public sealed class UtilityBrain
         bool edge = o.AtEdge && !wasAtEdge;
         wasAtEdge = o.AtEdge;
         if (!o.Available || o.Sleeping) return Intent.None;
-        if (arrive && o.CanCatch && Ticks >= nextCatch)
+        if (!reserved && arrive && o.CanCatch && Ticks >= nextCatch)
         {
             var action = Ticks >= nextTug && random.NextSingle() < .35f ? Intent.Tug : Intent.Latch;
             if (random.NextSingle() < (.12f + Traits.Mischief * .48f) * (lively ? 1 : .34f) * w.For(action))
@@ -96,7 +101,7 @@ public sealed class UtilityBrain
             nextChoice = Ticks + 16;
             return Intent.LookDown;
         }
-        if (still > 0 && Ticks >= nextTilt && !o.Moving && still * w.For(Intent.Tilt) >= 8)
+        if (!reserved && still > 0 && Ticks >= nextTilt && !o.Moving && still * w.For(Intent.Tilt) >= 8)
         {
             nextTilt = Ticks + 70;
             nextChoice = Ticks + 32;
@@ -114,7 +119,8 @@ public sealed class UtilityBrain
         }
         Score(Intent.Stand, .33f + (lively ? 0 : .17f));
         Score(Intent.Rest, .22f + Sleepiness * .62f + .13f * Traits.NapPreference);
-        if (o.IdleSeconds > 120 && Energy < .52f && Sleepiness > .69f) Score(Intent.Nap, .9f + Sleepiness);
+        if (o.IdleSeconds > 120 - 30 * night && Energy < .52f + .16f * night && Sleepiness > .69f)
+            Score(Intent.Nap, .9f + Sleepiness);
         Score(Intent.Stroll, .38f + Activity * .14f);
         Score(Intent.Jog, .18f + Activity * .55f);
         Score(Intent.Sprint, .06f + Activity * .74f);
@@ -124,7 +130,7 @@ public sealed class UtilityBrain
         if (o.CanPeek) Score(Intent.Peek, .14f + Traits.Shyness * .32f + Curiosity * .2f + (o.Near ? .17f : 0));
         if (o.CanPush && Ticks >= nextPush && !quiet && random.NextSingle() < (lively ? .23f : .05f))
             Score(Intent.Push, .32f + .38f * Traits.Mischief);
-        if (o.CanCatch && !o.Near && !quiet && Ticks >= nextCatch)
+        if (!reserved && o.CanCatch && !o.Near && !quiet && Ticks >= nextCatch)
             Score(Intent.Pounce, .11f + .28f * Traits.CursorInterest + .22f * Activity);
         if (choice is Intent.Push or Intent.Pounce) Cooldown(choice);
         return choice;

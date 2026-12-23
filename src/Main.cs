@@ -57,10 +57,14 @@ public partial class Main : Node3D
         m3Probe = args.Contains("--smoke-m3");
         frameProbe = args.Contains("--smoke-edges");
         runtimeProbe = OS.HasFeature("editor") && args.Contains("--smoke-runtime");
+        retryProbe = runtimeProbe && args.Contains("--test-retry");
+        lifeProbe = runtimeProbe && args.Contains("--test-life");
         m4Probe = args.Contains("--smoke-m4");
         galleryProbe = args.Contains("--pose-gallery");
         scaleProbe = m4Probe && args.Contains("--test-150");
-        m3Probe |= frameProbe || m4Probe || galleryProbe;
+        actionProbe = args.Contains("--smoke-actions");
+        emotionProbe = OS.HasFeature("editor") && args.Contains("--smoke-emotion");
+        m3Probe |= frameProbe || m4Probe || galleryProbe || actionProbe || emotionProbe;
         springProbe = args.Contains("--smoke-springs");
         calibrationProbe = args.Contains("--smoke-calibration");
         smoke = calibrationProbe || springProbe || args.Contains("--smoke");
@@ -68,6 +72,8 @@ public partial class Main : Node3D
         if (probe != null) probeHandle = (nint)long.Parse(probe.Split('=')[1]);
         var fixture = args.FirstOrDefault(a => a.StartsWith("--smoke-push=", StringComparison.Ordinal));
         if (fixture != null && OS.HasFeature("editor") && !headless) pushFixture = (nint)long.Parse(fixture.Split('=')[1]);
+        ConfigureStoryProbe(args);
+        m3Probe |= storyProbe;
         string root = ProjectSettings.GlobalizePath("res://");
         var (profile, options, dump) = OS.HasFeature("editor")
             ? RigInspector.Scan(root, inspect ? s => GD.Print(s) : null)
@@ -136,7 +142,10 @@ public partial class Main : Node3D
         baseScale = mapper.PixelsPerMeter;
         pivot.Scale = Vector3.One * baseScale; // Uniform calibration only. Never animate the mesh scale.
         var samples = SkinHull.Read(OS.HasFeature("editor") ? File.OpenRead(Path.Combine(root, profile.Asset)) : PackedRig.Model());
-        animation = new(model, skeleton, profile, height, min.Y, samples);
+        animation = new(model, skeleton, profile, height, min.Y, samples, emotionProbe || storyProbe ? 306 : null);
+        director = new(events, animation.ClipLength);
+        traceActions = args.Contains("--trace-actions");
+        events.Received += ObserveExecution;
         body.SetArmLengths(animation.ArmLengths * (settings.CharacterHeight / height));
         phantom = new(this, model, camera, style);
         hull = new(samples, skeleton, camera, dpi, profile);
@@ -147,7 +156,7 @@ public partial class Main : Node3D
         {
             tray = new TrayController { Visible = false };
             AddChild(tray);
-            tray.Setup(platform, Recall, mode => { ManualChoice(); body.Choose(mode); }, ArmAction,
+            tray.Setup(platform, Recall, ChooseTravel, ArmAction, Preview,
                 value => { ManualChoice(); scale.Request(value, 0); }, state);
             tray.Changed += PreferencesChanged;
             if (Live && !runtimeProbe) StartCompanion();
@@ -162,6 +171,7 @@ public partial class Main : Node3D
         expectedSize = window.Size;
         SetHidden(Live && (snapshot?.Fullscreen == true || platform?.Locked == true), true);
         if (Live) SaveState();
+        if (Live) StartEmotion(args.Contains("--trace-emotion"));
         ready = true;
         GD.Print($"{profile.Asset}: {skeleton.GetBoneCount()} bones, {dump.Animations.Length} clips; {window.Size} @ {dpi}x; {hull.Polygon.Length} hull points; transparent={window.Transparent && window.TransparentBg}");
     }
@@ -192,13 +202,14 @@ public partial class Main : Node3D
     void RebuildDesktop(DesktopSnapshot desktop)
     {
         bool recover = Live && ready && DisplaysChanged(snapshot!, desktop);
-        var saved = recover ? body.SavePosition() ?? state.Position : null;
+        bool held = body.Dragging || touch.Pressed;
+        var saved = recover && !held ? body.SavePosition() ?? state.Position : null;
         snapshot = desktop;
         windowsEnabled = tray?.WindowsEnabled ?? state.WindowsEnabled;
         var world = DesktopTopologyBuilder.Build(desktop, dpi, windowsEnabled && !smoke);
         body.SetDesktop(world);
         colliders.Rebuild(world);
-        if (recover)
+        if (recover && !held)
         {
             ManualChoice();
             touch = new();
@@ -212,6 +223,9 @@ public partial class Main : Node3D
         if (hidden && Live)
         {
             pendingAction = null;
+            recallPending = false;
+            director.Interrupt("隐藏");
+            interactions.Reset();
             CancelPlay();
             platform!.StopTug();
             SaveState();
@@ -224,6 +238,8 @@ public partial class Main : Node3D
     }
     void Recall()
     {
+        if (body.Dragging || touch.Pressed) { recallPending = true; return; }
+        recallPending = false;
         ManualChoice();
         touch = new();
         body.Recall();
@@ -231,6 +247,7 @@ public partial class Main : Node3D
     }
     void ArmAction(DesktopAction action)
     {
+        if (touch.Pressed || body.Dragging || hidden) return;
         ManualChoice();
         pendingAction = action;
         waitReason = refusal = "";
@@ -243,17 +260,20 @@ public partial class Main : Node3D
     void Act(double now, Point cursor)
     {
         if (pendingAction is not { } action || touch.Pressed) return;
-        if (action == DesktopAction.Tug && (input.Escape || input.JustPressed && now > actionAt - 1.8))
+        if (action == DesktopAction.Tug && input.JustPressed && now > actionAt - 1.8)
         {
-            DropAction(action, input.Escape ? "Esc" : "mouse button pressed during countdown");
+            DropAction(action, "mouse button pressed during countdown");
             return;
         }
         if (now < actionAt) return;
+        if (retryProbe && action == DesktopAction.Latch && now < actionAt + .25)
+            input = input with { Typing = true };
         if (action == DesktopAction.Tug && input.Button) { DropAction(action, "mouse button held at trigger time"); return; }
         bool retry = action >= DesktopAction.Latch;
-        if (retry && now > actionAt + ActionWindow)
+        if (now > actionAt + ActionWindow)
         {
             pendingAction = null;
+            director.Reject(TrayId(action), ActionSource.Tray, ActionResult.TimedOut, "等待超时");
             Unavailable(action, waitReason.Length > 0 ? waitReason : "pet never settled");
             return;
         }
@@ -274,21 +294,10 @@ public partial class Main : Node3D
         pendingAction = null;
         refusal = refusalDetail = "";
         refusalFinal = false;
-        bool started = action switch
-        {
-            DesktopAction.Window => body.GoTo(cursor),
-            DesktopAction.Taskbar => body.GoTo(body.Center, true),
-            DesktopAction.Chase => body.ChasePointer(cursor, desktopCenter.Y - animation.Head.Y),
-            DesktopAction.Peek => body.TogglePeek(),
-            _ => Perform(action switch
-            {
-                DesktopAction.Latch => Intent.Latch, DesktopAction.Tug => Intent.Tug, DesktopAction.Push => Intent.Push,
-                DesktopAction.Nap => Intent.Nap, DesktopAction.Tilt => Intent.Tilt, _ => Intent.LookDown
-            }, cursor, false)
-        };
+        bool started = StartTrayAction(action, cursor, now);
         if (started)
         {
-            if (waitReason.Length > 0) GD.Print($"Action {action} started after waiting ({waitReason})");
+            if (waitReason.Length > 0) GD.Print($"Action {action} started after waiting");
             waitReason = "";
             if (tray != null) tray.Tooltip = "Liora · DesktopPet";
             return;
@@ -305,15 +314,28 @@ public partial class Main : Node3D
         }
         Unavailable(action, detail);
     }
+    bool DispatchTray(DesktopAction action, Point cursor) => action switch
+        {
+            DesktopAction.Window => body.GoTo(cursor),
+            DesktopAction.Taskbar => body.GoTo(body.Center, true),
+            DesktopAction.Chase => body.ChasePointer(cursor, desktopCenter.Y - animation.Head.Y),
+            DesktopAction.Peek => body.TogglePeek(),
+            _ => Perform(action switch
+            {
+                DesktopAction.Latch => Intent.Latch, DesktopAction.Tug => Intent.Tug, DesktopAction.Push => Intent.Push,
+                DesktopAction.Nap => Intent.Nap, DesktopAction.Tilt => Intent.Tilt, _ => Intent.LookDown
+            }, cursor, false)
+        };
     void NoteWait(DesktopAction action, string detail)
     {
         if (detail == waitReason) return;
         waitReason = detail;
-        GD.Print($"Action {action} waiting: {detail}");
+        GD.Print($"Action {action} waiting");
     }
     void DropAction(DesktopAction action, string why)
     {
         pendingAction = null;
+        director.Reject(TrayId(action), ActionSource.Tray, ActionResult.Interrupted, "倒计时取消");
         waitReason = "";
         GD.Print($"Action {action} cancelled: {why}");
         if (tray != null) tray.Tooltip = why == "Esc" ? "Liora · 已取消：按下了 Esc" : "Liora · 已取消：倒计时内按下了鼠标键";
@@ -321,7 +343,7 @@ public partial class Main : Node3D
     void Unavailable(DesktopAction action, string detail)
     {
         waitReason = "";
-        GD.Print($"Unavailable action {action}: {detail}");
+        GD.Print($"Unavailable action {action}");
         if (tray != null) tray.Tooltip = refusal.Length > 0 ? "Liora · " + refusal : action switch
         {
             DesktopAction.Push => "Liora · 请选边框露出的普通窗口，松开按键后重试",
@@ -352,7 +374,10 @@ public partial class Main : Node3D
         pivot.Rotation = new(0, 0, -body.Angle + body.Lean);
         float leg = body.HalfHeight - animation.SeatOffset;
         var center = body.Center + new Point(-leg * MathF.Sin(body.Lean), body.HalfHeight - leg * MathF.Cos(body.Lean));
-        windowOrigin = mapper.Origin(center);
+        if (!DesktopRecovery.Writable(center * dpi)) return;
+        var origin = mapper.Origin(center);
+        if (!DesktopRecovery.Writable(origin)) return;
+        windowOrigin = origin;
         // Win32 rounds the host origin to whole physical pixels. Use its
         // actual projection centre for edge IK so the toe meets the same
         // pixel column as the depth quad, even on a fractional-DPI monitor.
@@ -394,7 +419,9 @@ public partial class Main : Node3D
             if (e.Down)
             {
                 if (!hull.Contains(e.Position - windowOrigin)) continue;
+                ai?.NotePress();
                 ai?.Manual();
+                director.Interrupt("用户接管");
                 CancelPlay();
                 body.Wake();
                 brain.Interacted();
@@ -407,7 +434,11 @@ public partial class Main : Node3D
             {
                 if (!touch.Pressed) continue;
                 AnimateTouch(p, e.Time, false);
-                if (body.Dragging) body.Release(p, e.Time);
+                if (body.Dragging)
+                {
+                    body.Release(p, e.Time);
+                    ai?.NoteRelease();
+                }
                 else if (body.Peeking) body.Duck();
                 React(touch.Release(p, e.Time));
             }
@@ -429,6 +460,7 @@ public partial class Main : Node3D
         React(touch.Move(point, time, over));
         if (touch.Dragging && !body.Dragging)
         {
+            director.Interrupt("用户抓取");
             body.Grab(touch.Start, touch.StartedAt, pressedGrip);
             if (body.Dragging) ai?.RecordGrab();
         }
@@ -442,17 +474,19 @@ public partial class Main : Node3D
             double now = Time.GetTicksUsec() / 1e6;
             if (platform != null && !m3Probe)
             {
-                var desktop = runtimeProbe && ai != null ? snapshot! : platform.PollDesktop(now);
+                var desktop = runtimeProbe && (ai != null || lifeProbe) ? snapshot! : platform.PollDesktop(now);
                 if (snapshot != desktop || windowsEnabled != tray!.WindowsEnabled) RebuildDesktop(desktop);
                 SetHidden(Live && (tray!.Hidden || desktop.Fullscreen || platform.Locked));
             }
             float dt = smoke || probeHandle != 0 || m3Probe ? 1f / 60 : (float)Math.Min(delta, .1);
+            if (Live) UpdateEmotion(now);
             if (hidden)
             {
                 ai?.Pump();
                 if (ai?.PanelOpen == true) Engine.MaxFps = 30;
                 if (body.Dragging) body.CancelGrab();
                 if (touch.Pressed) touch = new();
+                CheckDesktop(now);
                 while (platform!.TryRead(out _)) { }
                 return;
             }
@@ -469,12 +503,21 @@ public partial class Main : Node3D
             {
                 cursor = body.Lower + new Point(210, 45);
                 input = default;
+                if (lifeProbe) DriveLifeProbe(now);
                 SetMeta("life_ticks", brain.Ticks);
                 SetMeta("life_play", body.Play.ToString());
                 SetMeta("life_sleep", body.DeepSleep);
                 SetMeta("life_habit", body.Habit.ToString());
             }
-            if (pushFixture != 0) DrivePushFixture(now);
+            if (Live)
+            {
+                if (!runtimeProbe) focusBuffer.Sample(now, input.Typing, input.Button || input.Idle < .12f);
+                if (Quiet) SilenceAutonomy();
+            }
+            if (storyProbe) { now = frame / 60d; DriveStory(now); }
+            else if (pushFixture != 0) DrivePushFixture(now);
+            else if (emotionProbe) DriveEmotion();
+            else if (actionProbe) DriveActions();
             else if (galleryProbe) DriveGallery();
             else if (m4Probe) DriveM4();
             else if (frameProbe) DriveEdges();
@@ -483,14 +526,25 @@ public partial class Main : Node3D
             else if (smoke) DriveSmoke();
             else if (!runtimeProbe) InputFrame(now, cursor, fromHead);
 
+            if (recallPending && !touch.Pressed && !body.Dragging) Recall();
+            if (Live && input.Escape)
+            {
+                director.Interrupt("Esc");
+                if (pendingAction is { } armed) DropAction(armed, "Esc");
+            }
             Act(now, cursor);
             TickCompanion(now, dt, cursor);
             if (Live) Think(now, dt, cursor, fromHead);
             if (!m3Probe) body.TrackPointer(cursor, desktopCenter.Y - animation.Head.Y);
             CommitScale(now);
             body.Step(dt);
+            if (Live) CheckDesktop(now);
             if (Live) AfterStep(now);
-            ai?.AfterMotion();
+            interactions.AfterMotion(body, events);
+            director.Advance(now, dt, body);
+            animation.PerformancePose = director.Sample;
+            if (Live) Express(now, cursor, fromHead);
+            else if (storyProbe) animation.Expression = director.Story?.Cue(emotion.Current);
             animation.Advance(dt, fromHead, new(cursor.X, cursor.Y), body);
             PositionPet();
             hullDelta += dt;
@@ -498,7 +552,10 @@ public partial class Main : Node3D
             if (Live) ScheduleFrame(now);
             PlaceCompanion(dt);
             tray?.ShowTravel(body.Mode);
-            if (galleryProbe) CheckGallery();
+            if (storyProbe) CheckStory();
+            else if (emotionProbe) CheckEmotion();
+            else if (actionProbe) CheckActions();
+            else if (galleryProbe) CheckGallery();
             else if (m4Probe) CheckM4();
             else if (frameProbe) CheckEdges();
             else if (m3Probe) CheckM3();
@@ -534,7 +591,7 @@ public partial class Main : Node3D
             }
             return;
         }
-        if (frame == 10) animation.React(Gesture.Poke);
+        if (frame == 10) React(Gesture.Poke);
         if (frame == 90) touch.Press(body.Center - new Point(0, 60), now);
         if (frame is > 90 and <= 108)
         {
@@ -562,7 +619,7 @@ public partial class Main : Node3D
         if (++frame == 90 && !springProbe)
         {
             var poly = hull.Polygon;
-            GD.Print($"Smoke: clip={animation.Playing}, hull X={poly.Min(p => p.X):F1}..{poly.Max(p => p.X):F1}, Y={poly.Min(p => p.Y):F1}..{poly.Max(p => p.Y):F1}, head={head}");
+            GD.Print($"Smoke: clip={director.Sample?.Clip.Clip ?? animation.Playing}, hull X={poly.Min(p => p.X):F1}..{poly.Max(p => p.X):F1}, Y={poly.Min(p => p.Y):F1}..{poly.Max(p => p.Y):F1}, head={head}");
             bool ok = poly.Length >= 3 && poly.All(p => p.IsFinite() && p.X >= 0 && p.Y >= 0 && p.X <= GetWindow().Size.X && p.Y <= GetWindow().Size.Y) && animation.SmokeReactionActive;
             if (!ok) throw new InvalidOperationException("Clip or hull smoke check failed");
         }
@@ -575,7 +632,9 @@ public partial class Main : Node3D
     public override void _ExitTree()
     {
         platform?.StopTug();
+        director?.Interrupt("退出");
         ai?.Dispose();
+        if (ready) SaveEmotion(true);
         if (ready) SaveState();
         platform?.Dispose();
     }

@@ -82,6 +82,7 @@ public sealed class WindowPush(PushPlan plan)
     public PushPlan Plan { get; } = plan;
     public float Actual { get; private set; }
     public int Requested { get; private set; }
+    public bool Accepted { get; private set; }
     public bool Blocked { get; private set; } = plan.Window.Maximized;
     public bool Complete => Actual * Plan.Sign == Plan.Distance && !Blocked;
     public bool Moving { get; private set; }
@@ -129,7 +130,7 @@ public sealed class WindowPush(PushPlan plan)
             if (double.IsNaN(firstRequest)) firstRequest = now;
             Requested = target;
             if (target >= 30 && double.IsNaN(thirtyRequested)) thirtyRequested = now;
-            tryMove(Plan, Plan.Sign * target);
+            Accepted |= tryMove(Plan, Plan.Sign * target);
         }
         return PushResult.Waiting;
     }

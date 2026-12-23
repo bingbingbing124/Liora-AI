@@ -27,11 +27,14 @@ public sealed partial class PetMotion
     Vector2 playStart, lastCursor, lastSpeed, pointerVelocity;
     float playDuration;
     bool longApproach, pushSucceeded, sitOnLanding;
+    public bool PushConfirmed => pushSucceeded;
+    public bool PushAccepted { get; private set; }
     ShakeOff shakeOff = new();
     public bool ExternalShakeSampling { get; set; }
     public float PixelScale { get; set; } = 1;
     public bool TryCatchPointer(Vector2 cursor, Vector2 left, Vector2 right, float random)
     {
+        if (visualPounce) return false;
         bool air = Pounce is PouncePhase.Jump or PouncePhase.Fly or PouncePhase.Touch;
         // Preserve both grounded taps. Convert the second contact to a tug.
         if (!air && (!GrabbingPointer || pounceTime < .46f)) return false;
@@ -82,7 +85,7 @@ public sealed partial class PetMotion
         Game = game;
         Grounded = false;
         PlayTime = WingPhase = Angle = angularSpeed = 0;
-        pushSucceeded = sitOnLanding = false;
+        PushAccepted = pushSucceeded = sitOnLanding = false;
         lastCursor = ContactPoint = contact;
         direction = game == Intent.Push ? pushSign : Center.X <= contact.X ? 1 : -1;
         if (game == Intent.Tug && desktop != null)
@@ -99,9 +102,11 @@ public sealed partial class PetMotion
         random = Math.Clamp(random, 0, 1);
         HoldSeconds = game == Intent.Latch ? 5 + random * 2 : game == Intent.Tug ? 3.5f + random : 1.5f;
     }
-    public void TrackPlay(Vector2 target, bool pushed = false)
+    public void TrackPlay(Vector2 target, bool pushed = false, bool accepted = false)
     {
         ContactPoint = target;
+        // The platform bridge releases its plan before the director publishes completion.
+        PushAccepted |= accepted;
         pushSucceeded |= pushed;
     }
     Vector2 PlayCenter() => ContactPoint + StandHeight * (Game switch

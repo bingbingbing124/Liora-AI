@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Net.Http;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using DesktopPet.Behavior;
@@ -16,7 +17,7 @@ namespace DesktopPet.Companion;
 
 // State and scene access stay on the Godot thread. Only immutable turn snapshots,
 // the platform capture and cancellable HTTP work cross the thread boundary.
-internal sealed class CompanionSession : IDisposable
+internal sealed partial class CompanionSession : IDisposable
 {
     readonly IDesktopPlatformBridge platform;
     readonly TrayController tray;
@@ -27,8 +28,22 @@ internal sealed class CompanionSession : IDisposable
     readonly Func<string, nint, bool, CancellationToken, (Perception Desktop, byte[]? Jpeg)> observe;
     readonly ChatMemory memory = new();
     readonly CompanionProfile profile;
-    public Weights EffectiveWeights => profile.Memory.Effective(profile.Recipe, DateTimeOffset.Now);
-    public void RecordGrab() => profile.Record(Interaction.Grab, DateTimeOffset.Now);
+    internal CompanionProfile Profile => profile;
+    internal bool Speaking => chat.Revealing;
+    internal bool UserBusy => chat.Editing || PanelOpen || userTurn && request != null || asking != null;
+    internal bool Quiet { get; set; }
+    bool automaticActions;
+    Interaction? recent;
+    double recentAt;
+    void Record(Interaction interaction)
+    {
+        recent = interaction;
+        recentAt = now;
+        profile.Record(interaction, DateTimeOffset.Now);
+        NoteInteraction(interaction);
+    }
+    public void RecordGrab() => Record(Interaction.Grab);
+    internal float Energy { get; set; }
     public void ExpireEvents() => profile.ExpireEvents(DateTimeOffset.Now);
     readonly ObservationTimer timer = new();
     readonly ConcurrentQueue<Action> pending = new();
@@ -41,17 +56,40 @@ internal sealed class CompanionSession : IDisposable
     string notice = "";
     readonly Func<string> physical;
     double now, testAt;
-    bool hidden, userTurn, inverted, shaken, broken, disposed, testPending;
-    int manual;
-    PlayPhase previous;
-    public readonly CompanionActions Actions = new();
-    public bool PanelOpen => panel.Open;
+    bool hidden, userTurn, broken, disposed, testPending;
+    readonly ActionDirector director;
+    readonly TurnGate turns = new();
+    readonly Outreach outreach = new();
+    internal readonly CompanionMood Mood = new();
+    internal System.Numerics.Vector2 Cursor { get; set; }
+    internal Emotion Emotion { get; set; } = new();
+    internal bool Focused => Mood.Active(now) == Atmosphere.Focus;
+    internal bool Thinking => request != null && userTurn && now - started is >= .45 and < 3.5;
+    internal bool Trace { get; set; }
+#if DEBUG
+    internal int ProbeHistory => memory.Snapshot(50).Length;
+    internal bool ProbeWaiting => request != null;
+    internal void ProbeTurn(string line) => Start(line, true);
+#endif
+    double started, fallbackUntil, nextTrace, latency;
+    string errorKind = "无";
+    ActionPermissions Permissions => new(tray.WindowsEnabled, tray.InteractionEnabled, tray.MischiefEnabled);
+    bool Blocked => hidden || disposed || platform.Locked || input.Escape || input.Blocked;
+    bool Paused => Quiet || Focused || Blocked || input.Idle >= 600 || PanelOpen || chat.Editing ||
+        pet.Dragging || testPending;
+    internal Behavior.Expression Pose(Behavior.Expression basis) =>
+        Inspecting ? basis with { Look = new(.12f, .88f), Attention = AttentionKind.Hover, Sleepy = .18f } :
+            Mood.Pose(basis, now, Quiet, Thinking || now < fallbackUntil);
+    internal string Diagnostics => $"vibe={Mood.Active(now, Quiet)} budget={outreach.Budget(now)} " +
+        $"cooldown={outreach.Remaining(now):F0} reason={(Paused ? "暂停" : outreach.Reason)} ms={latency:F0} error={errorKind}";
+    public readonly CompanionActions Actions;
+    public bool PanelOpen => panel.Open || desk?.Visible == true;
     public bool Running { get; private set; }
     public bool OverlayVisible => chat.Visible;
-    public bool Animating => panel.Open || chat.Animating;
+    public bool Animating => PanelOpen || chat.Animating || Inspecting;
 
     public CompanionSession(Node parent, IDesktopPlatformBridge platform, TrayController tray, PetMotion pet,
-        ICompanionEventBus events, Func<string> physical, ICompanionClient? client = null, AiConfigFile? config = null,
+        ICompanionEventBus events, Func<string> physical, ActionDirector director, ICompanionClient? client = null, AiConfigFile? config = null,
         Func<string, nint, bool, CancellationToken, (Perception Desktop, byte[]? Jpeg)>? observe = null)
     {
         this.platform = platform;
@@ -59,24 +97,33 @@ internal sealed class CompanionSession : IDisposable
         this.pet = pet;
         this.physical = physical;
         this.events = events;
+        this.director = director;
+        Actions = new(director);
         this.client = client ?? new OpenAiClient();
         this.observe = observe ?? platform.Observe;
         file = config ?? new(ProjectSettings.GlobalizePath("user://ai_config.json"), WindowsSecrets.Protect, WindowsSecrets.Unprotect);
         try { settings = file.Load(); }
-        catch { broken = true; notice = "读取失败，已停用 AI。重新填写并保存可重置配置。"; }
+        catch { broken = true; notice = "读取失败，已停用 AI。请保留原配置，检查版本与加密状态。"; }
         Running = settings.Ready;
         profile = new(config == null ? ProjectSettings.GlobalizePath("user://") : null,
             DateTimeOffset.Now, settings.Personas[settings.Selected].Prompt);
+        profile.HistoryReset += () => { recent = null; Revoke(); };
         var theme = Ui.Style();
         float dpi = platform.DpiScale;
         chat = new(parent, theme, dpi, text => Start(text, true));
         panel = new(parent, dpi, theme, Save, Fetch, Clear, Sound, () => pending.Enqueue(RefreshRendering), profile, Compile);
+        panel.AuthorizationChanged += Revoke;
+        chat.CancelRequested += Manual;
+        tray.CancelRequested += Cancel;
+        tray.Changed += PermissionsChanged;
+        lastPermissions = Permissions;
         tray.ShowSound(settings.Volume, settings.Mute);
         tray.SettingsRequested += Open;
         tray.VolumeRequested += OpenSound;
         tray.MuteRequested += ToggleMute;
         tray.ChatRequested += Invite;
         events.Received += OnEvent;
+        SetupSharing(parent, theme, config != null);
     }
 
     void RefreshRendering()
@@ -85,11 +132,12 @@ internal sealed class CompanionSession : IDisposable
         RenderingServer.RenderLoopEnabled = panel.Open;
         Engine.MaxFps = panel.Open ? 30 : 5;
     }
-    void Open() => pending.Enqueue(() => { panel.Show(settings); panel.Notice(profile.Warning.Length > 0 ? profile.Warning : notice); });
-    void OpenSound() => pending.Enqueue(() => panel.ShowSound(settings));
+    void Open() => pending.Enqueue(() => { desk?.Hide(); Manual(); panel.Show(settings); panel.Notice(profile.Warning.Length > 0 ? profile.Warning : notice); });
+    void OpenSound() => pending.Enqueue(() => { desk?.Hide(); panel.ShowSound(settings); });
     void ToggleMute() => pending.Enqueue(() => Sound(settings.Volume, !settings.Mute));
     void Invite() => pending.Enqueue(() =>
     {
+        desk?.Hide();
         if (!settings.Ready) { Open(); return; }
         if (hidden) { tray.Tooltip = "Liora · 请先显示桌宠"; return; }
         chat.Invite();
@@ -113,7 +161,7 @@ internal sealed class CompanionSession : IDisposable
     }
     void Clear()
     {
-        Stop();
+        Revoke();
         memory.Clear();
         chat.Clear();
         Status("对话记忆已清空。");
@@ -121,10 +169,19 @@ internal sealed class CompanionSession : IDisposable
     void Save(AiSettings value, bool observe)
     {
         try { file.Save(value); }
-        catch { Status("无法保存，请检查用户数据目录和 Windows 加密服务。"); return; }
-        Stop();
+        catch
+        {
+            Revoke();
+            Running = false;
+            memory.Clear();
+            chat.Clear();
+            Status("保存失败，本次已停用 AI。原文件保留，重启前请检查配置版本、目录和加密服务。");
+            return;
+        }
+        Revoke();
         chat.Clear();
         if (settings.Api != value.Api || settings.Key != value.Key || settings.Model != value.Model ||
+            settings.Titles != value.Titles || settings.Vision != value.Vision || settings.ShareState != value.ShareState ||
             settings.Personas[settings.Selected] != value.Personas[value.Selected] || !value.Enabled)
             memory.Clear();
         memory.Trim(value.Capacity);
@@ -134,7 +191,6 @@ internal sealed class CompanionSession : IDisposable
         timer.Reset();
         tray.ShowSound(settings.Volume, settings.Mute);
         panel.SyncSound(settings);
-        Actions.Cancel(pet);
         panel.Hide();
         Status(settings.Ready ? "设置已保存，单击角色可呼出聊天气泡。" : "本地自主陪伴");
         if (observe)
@@ -147,6 +203,8 @@ internal sealed class CompanionSession : IDisposable
     }
     static string Failure(Exception ex) => ex switch
     {
+        PictureUnavailableException => "当前服务或模型未接受图片。没有补发文字，请改用支持视觉的模型。",
+        PrivateContentException => "发现疑似敏感信息，已在本机拦截。请检查输入、人设及纸条。",
         HttpRequestException { StatusCode: { } code } => $"服务返回 HTTP {(int)code}，请检查地址、密钥和模型。",
         OperationCanceledException => "请求超时或桌面不可用，稍后再试。",
         HttpRequestException => "无法连接模型服务，请检查网络和地址。",
@@ -154,7 +212,7 @@ internal sealed class CompanionSession : IDisposable
     };
     void Fetch(AiSettings s)
     {
-        if (listing != null) return;
+        if (!s.Enabled || Blocked || listing != null || !panel.Authorized) return;
         panel.Querying = true;
         panel.Notice("正在读取模型列表…");
         var source = listing = new(TimeSpan.FromSeconds(25));
@@ -163,13 +221,16 @@ internal sealed class CompanionSession : IDisposable
         {
             string[]? ids = null;
             string? error = null;
-            try { ids = await client.Models(s, token).ConfigureAwait(false); }
+            try { token.ThrowIfCancellationRequested(); ids = await client.Models(s, token).ConfigureAwait(false); }
             catch (Exception e) { error = Failure(e); }
             pending.Enqueue(() =>
             {
+                if (listing != source) return;
                 panel.Querying = false;
                 source.Dispose();
                 listing = null;
+                if (Blocked || !panel.Authorized) return;
+                if (token.IsCancellationRequested) { panel.Notice("模型列表请求已超时。"); return; }
                 if (ids == null) panel.Notice(error!);
                 else panel.Populate(s, ids);
             });
@@ -177,7 +238,7 @@ internal sealed class CompanionSession : IDisposable
     }
     void Compile(AiSettings draft)
     {
-        if (compiling != null) return;
+        if (!draft.Ready || Blocked || compiling != null || !panel.Authorized) return;
         var before = profile.Recipe;
         var prompt = draft.Personas[draft.Selected].Prompt;
         var source = compiling = new(TimeSpan.FromSeconds(20));
@@ -190,6 +251,7 @@ internal sealed class CompanionSession : IDisposable
             string error = "";
             try
             {
+                token.ThrowIfCancellationRequested();
                 var answer = await client.CompilePersona(draft, token).ConfigureAwait(false);
                 result = before.Compile(prompt, answer);
                 token.ThrowIfCancellationRequested();
@@ -197,9 +259,12 @@ internal sealed class CompanionSession : IDisposable
             catch (Exception ex) { result = null; error = Failure(ex); }
             pending.Enqueue(() =>
             {
+                if (compiling != source) return;
                 panel.Compiling = false;
                 compiling = null;
                 source.Dispose();
+                if (Blocked || !panel.Authorized) return;
+                if (token.IsCancellationRequested) { panel.Notice("人设请求已超时，原权重已保留。"); return; }
                 if (result == null) panel.Notice(error + " 原权重已保留。");
                 else if (!ReferenceEquals(before, profile.Recipe) || !panel.Matches(draft))
                     panel.Notice("设置已变更，未覆盖当前权重。");
@@ -207,121 +272,212 @@ internal sealed class CompanionSession : IDisposable
             });
         });
     }
+    ActionPermissions lastPermissions;
+    void PermissionsChanged()
+    {
+        if (Permissions != lastPermissions) Manual();
+        lastPermissions = Permissions;
+        if (tray.Quiet && !userTurn) Manual();
+    }
+
     public void Manual()
     {
-        manual++;
+        CancelPolish();
+        CancelQuestion();
+        inspectUntil = 0;
+        Stop();
         Actions.Cancel(pet);
+        chat.CancelPlayback();
+        fallbackUntil = 0;
+        Mood.EndCue();
+    }
+
+    void Revoke()
+    {
+        Manual();
+        Mood.Clear();
+        listing?.Cancel();
+        listing?.Dispose();
+        listing = null;
+        compiling?.Cancel();
+        compiling?.Dispose();
+        compiling = null;
+        panel.Querying = panel.Compiling = false;
+    }
+    void Cancel()
+    {
+        desk?.Hide();
+        Revoke();
+        Status("已停止当前请求、表演与临时氛围。");
     }
     void Stop()
     {
+        turns.Revoke();
         request?.Cancel();
         request?.Dispose();
         request = null;
         testPending = false;
     }
-    void Start(string text, bool user = false, bool test = false)
+
+    string[] Offer(bool automatic) => ActionOffer.Available(pet, Permissions, director,
+        Quiet || Focused || automatic, !automatic && settings.Titles, Cursor);
+
+    void Start(string text, bool user = false, bool test = false, Offering? gift = null)
     {
-        if (hidden || !settings.Ready || disposed || platform.Locked) return;
-        if (request != null && !user && !test) return;
+        bool automatic = !user && !test;
+        if (Blocked || !Running || !settings.Ready || PanelOpen || automatic && asking != null)
+        { gift?.Dispose(); return; }
+        if (automatic && !outreach.TryBegin(now, !Paused && request == null && !chat.Revealing &&
+            !Actions.Locked(now) && director.Current == null, profile.Recipe.Weights.Chattiness)) return;
+        if (!automatic)
+        {
+            Manual();
+            if (director.Current?.Source == ActionSource.Autonomous) director.Interrupt("用户对话");
+        }
         string brief = "";
+        var s = gift?.Isolate(settings) ?? SharingPolicy.ForTurn(settings, automatic);
+        string pose = gift == null ? physical() : "";
+        Keepsake[] recalls = [];
+        if (s.ShareState)
+            pose += "。" + SharingPolicy.DescribeState(Emotion.Current, Energy, now - recentAt < 300 ? recent : null, profile.Memory);
         if (user)
         {
+            outreach.Engaged(now);
             timer.Reset();
             var sent = DateTimeOffset.Now;
-            brief = profile.Memory.Brief(sent, profile.Recipe.MemoryEnabled, profile.Recipe.DynamicMoodEnabled);
-            profile.Record(Interaction.Chat, sent);
+            if (gift == null)
+            {
+                recalls = bookBusy ? [] : book.Related(text, settings, Clock());
+                brief = profile.Memory.Brief(sent, profile.Recipe.MemoryEnabled, profile.Recipe.DynamicMoodEnabled)
+                    + Keepsakes.Context(recalls);
+            }
+            else inspectUntil = now + 1.25;
+            Record(Interaction.Chat);
         }
-        Stop();
-        userTurn = user || test;
+        userTurn = !automatic;
+        var ticket = turns.Begin(Permissions, automatic);
         var source = request = new(TimeSpan.FromSeconds(90));
         var token = source.Token;
-        int revision = manual;
-        var s = settings;
-        var history = memory.Snapshot(s.Capacity);
-        string pose = physical();
+        ChatLine[] history = automatic || gift != null ? [] : memory.Snapshot(s.Capacity);
+        var offered = gift == null ? Offer(automatic) :
+            Offer(true).Where(a => a is "wave" or "happy_tail" or "tilt_head" or "bow" or "breathe").ToArray();
         nint active = lastExternal;
         bool vision = s.Vision && !panel.Open;
+        started = now;
+        errorKind = "无";
         if (test) Status("正在观察桌面…");
+        bool Current() => request == source && turns.Current(ticket, Permissions, Running,
+            Blocked || PanelOpen || pet.Dragging, Paused);
+        void Failed(Exception ex)
+        {
+            if (!Current()) { if (request == source) Stop(); return; }
+            latency = (now - started) * 1000;
+            errorKind = ex is OperationCanceledException ? "超时" : ex is HttpRequestException ? "网络" :
+                ex is PrivateContentException ? "隐私拦截" : "格式";
+            Status(Failure(ex));
+            if (gift != null) chat.Begin(Failure(ex), "投喂提示", false);
+            if (!automatic) fallbackUntil = now + 1.3;
+            Stop();
+        }
         _ = Task.Run(async () =>
         {
             byte[]? frame = null;
             try
             {
-                var observation = observe(pose, active, vision && client.AcceptsImages(s), token);
+                token.ThrowIfCancellationRequested();
+                if (SharingPolicy.Confidential(text, s.Key) || SharingPolicy.Confidential(brief, s.Key) ||
+                    gift == null && SharingPolicy.Confidential(s.Personas[s.Selected].Prompt, s.Key)) throw new PrivateContentException();
+                bool capture = vision && client.AcceptsImages(s);
+                (Perception Desktop, byte[]? Jpeg) observation = s.Titles || capture
+                    ? observe(pose, active, capture, token) : (new(DateTime.Now, pose, "", 0, [], false), null);
                 frame = observation.Jpeg;
                 token.ThrowIfCancellationRequested();
-                var seen = observation.Desktop;
-                // Keep at most one pending text refresh, even on very fast long streams.
-                string? latest = null;
-                void Stream(string partial)
+                var seen = SharingPolicy.Filter(observation.Desktop, s);
+                if (gift != null)
                 {
-                    if (Interlocked.Exchange(ref latest, partial) != null) return;
-                    pending.Enqueue(() =>
-                    {
-                        string current = Interlocked.Exchange(ref latest, null)!;
-                        if (request == source && !token.IsCancellationRequested) chat.Receive(current, false);
-                    });
+                    frame = gift.Jpeg;
+                    if (frame != null && !client.AcceptsImages(s)) throw new PictureUnavailableException();
+                    await Task.Delay(700, token).ConfigureAwait(false);
                 }
-                var reply = await client.Complete(s, seen, history, text, frame, Stream, token, brief).ConfigureAwait(false);
+                else if (seen.Private || !capture)
+                {
+                    if (frame != null) Array.Clear(frame);
+                    frame = null;
+                }
+                if (seen.Active == 0) offered = offered.Where(n => n is not ("fly_to_active_window" or "fly_to_window")).ToArray();
+                seen = seen with { Offered = offered };
+                // SSE is consumed off thread. Never publish a partial protocol to the UI.
+                var reply = await client.Complete(s, seen, history, text, frame, _ => { }, token, brief).ConfigureAwait(false);
+                if (gift != null) reply = new(reply.Text, reply.Actions);
                 token.ThrowIfCancellationRequested();
+                if (SharingPolicy.Confidential(reply.Text, s.Key)) throw new PrivateContentException();
+                bool image = frame != null && client.AcceptsImages(s);
                 pending.Enqueue(() =>
                 {
-                    if (request != source) return;
-                    chat.Receive(reply.Text, true);
+                    if (!Current()) { if (request == source) Stop(); return; }
+                    if (token.IsCancellationRequested) { Failed(new OperationCanceledException()); return; }
+                    var available = Offer(automatic);
+                    var denied = reply.Actions.FirstOrDefault(a => !ActionOffer.Accepts(a, offered) ||
+                        !ActionOffer.Accepts(a, available) || a.Name is "fly_to_active_window" or "fly_to_window" &&
+                        (seen.Resolve(a) is not { } w || !pet.HasWindow(w.Handle, w.Pid)));
+                    if (reply.Actions.Length > CompanionActions.MaxSteps || denied != null)
+                    {
+                        var id = denied?.Name;
+                        director.Reject(id != null && (CompanionCommand.Allowed(id) || id is "push_window" or "tug_cursor") ?
+                            id : "unknown", ActionSource.Model, ActionResult.Denied, "动作不可用或超限");
+                        reply = new(reply.Text, []);
+                    }
+                    latency = (now - started) * 1000;
+                    chat.Receive(reply.Text, true, automatic);
                     chat.EndStream();
-                    memory.Commit(s.Capacity, user ? text : null, reply);
-                    if (revision == manual && !pet.Dragging) Actions.Enqueue(reply.Actions, seen, now);
+                    if (!automatic && gift == null && recalls.Length == 0) memory.Commit(s.Capacity, user ? text : null, reply);
+                    if (recalls.Length > 0) RecordRecall(recalls);
+                    if (gift != null && reply.Silent) Status("投喂完成，模型选择保持安静。");
+                    if (automatic && !reply.Silent) outreach.Delivered(now);
+                    Mood.Respond(reply, now, user, Emotion);
+                    if (reply.Actions.Length > 0)
+                    {
+                        automaticActions = automatic;
+                        Actions.Enqueue(reply.Actions, seen, now);
+                    }
                     if (test)
                     {
-                        var mode = seen.Private ? "隐私保护，已使用文字" : frame == null || !client.AcceptsImages(s) ? "文字" : "图片";
+                        var mode = seen.Private ? "隐私保护，已使用文字" : image ? "图片" : "文字";
                         Status($"观察完成（{mode}）" + (reply.Silent ? "，选择安静陪伴。" : "。"));
                     }
                     Stop();
                 });
             }
-            catch (Exception ex)
-            {
-                string message = Failure(ex);
-                pending.Enqueue(() =>
-                {
-                    if (request != source) return;
-                    chat.EndStream();
-                    Status(message);
-                    if (user || test) chat.Begin(message, "连接提示", false);
-                    Stop();
-                });
-            }
-            finally { if (frame != null) Array.Clear(frame); }
+            catch (Exception ex) { pending.Enqueue(() => Failed(ex)); }
+            finally { if (frame != null) Array.Clear(frame); gift?.Dispose(); }
         });
     }
     void OnEvent(CompanionEvent e)
     {
         if (e is VisibilityChanged show)
         {
+            sampler.Break();
             hidden = !show.Visible;
             if (hidden)
             {
-                Stop();
+                desk?.Hide();
+                Revoke();
                 chat.Clear();
-                Manual();
-                shaken = inverted = false;
-                previous = PlayPhase.None;
             }
             return;
         }
         if (hidden) return;
         if (e is Touched touch)
         {
-            profile.Record(touch.Gesture switch
+            outreach.Engaged(now);
+            Record(touch.Gesture switch
             {
                 Gesture.Petting => Interaction.Pat, Gesture.Shake => Interaction.Shake, _ => Interaction.Click
-            }, DateTimeOffset.Now);
+            });
         }
         if (!Running) return;
-        if (e is Touched { Gesture: Gesture.Poke }) chat.Invite();
-        if (e is Touched { Gesture: Gesture.Shake }) shaken = true;
-        if (e is InteractionFinished result && settings.Reactions && !Paused && request == null &&
-            timer.TryReaction(now, profile.Recipe.Weights.Chattiness))
+        if (e is Touched { Gesture: Gesture.Poke } && !PanelOpen) chat.Invite();
+        if (e is InteractionFinished result && settings.Reactions && !Paused && request == null)
         {
             var detail = result.Outcome switch
             {
@@ -332,21 +488,6 @@ internal sealed class CompanionSession : IDisposable
             Start($"你{detail}。应景吐槽一句，别重复该动作。");
         }
     }
-    public void AfterMotion()
-    {
-        if (!Running) return;
-        if (pet.Dragging && pet.Grip.Leg && pet.Inversion > .5f) inverted = true;
-        if (inverted && pet.Tumbling) shaken = true;
-        if (pet.Grounded && !pet.Dragging)
-        {
-            if (inverted && (shaken || pet.ImpactSpeed > 1200)) events.Publish(new InteractionFinished(InteractionOutcome.InvertedLanding));
-            inverted = shaken = false;
-        }
-        if (previous == PlayPhase.Pull && pet.Play != PlayPhase.Pull) events.Publish(new InteractionFinished(InteractionOutcome.TugEnded));
-        if (previous != PlayPhase.Pant && pet.Play == PlayPhase.Pant) events.Publish(new InteractionFinished(InteractionOutcome.PushFailed));
-        previous = pet.Play;
-    }
-    bool Paused => hidden || platform.Locked || input.Idle >= 600 || panel.Open || chat.Editing;
     public void Pump()
     {
         for (int i = 0; i < 128 && pending.TryDequeue(out var action); i++) action();
@@ -355,17 +496,29 @@ internal sealed class CompanionSession : IDisposable
     {
         now = time;
         input = sample;
-        if (Running && sample.Foreground != lastExternal && platform.IsExternal(sample.Foreground)) lastExternal = sample.Foreground;
-        if (!userTurn && request != null && input.Idle >= 600) { Stop(); chat.EndStream(); }
+        if (platform.TakeDrop() is { } files && tray.InteractionEnabled) Dropped(files);
+        if (Running && (settings.Titles || settings.Vision) && sample.Foreground != lastExternal &&
+            platform.IsExternal(sample.Foreground)) lastExternal = sample.Foreground;
+        bool afterFocus = outreach.Update(now, Quiet || Focused);
+        if ((input.Escape || input.Blocked) && (request != null || listing != null || compiling != null ||
+            testPending || Actions.Locked(now) || chat.Revealing || Mood.Active(now) != Atmosphere.None)) Revoke();
+        if (Blocked) desk?.Hide();
+        if (request != null && (!userTurn && Paused || pet.Dragging || PanelOpen)) Manual();
+        if (Paused) chat.SilenceAutomatic();
+        if (Paused && automaticActions) { Actions.Cancel(pet); automaticActions = false; }
+        if (Trace && now >= nextTrace) { GD.Print("COMPANION " + Diagnostics); nextTrace = now + 3; }
         Pump();
+        TickJournal();
+        TickQuestion();
         if (!Running) return;
         if (testPending && time >= testAt)
         {
             testPending = false;
             Start("请观察现在的桌面，主动说一句应景的话。", test: true);
         }
-        if (timer.Due(dt, settings.Minutes, Paused || request != null || pet.Dragging || testPending, profile.Recipe.Weights.Chattiness))
-            Start("定时观察。用户专注时可只输出 [SILENT] 和动作，适合打招呼时自然聊一句。");
+        bool due = timer.Due(dt, settings.Minutes, Paused || request != null, profile.Recipe.Weights.Chattiness);
+        if (settings.Minutes > 0 && (afterFocus || due))
+            Start("定时观察。适合关心时简短说一句，其他时间输出 [SILENT]。");
     }
     public void Place(float dt, DesktopRect work, DesktopRect bounds) =>
         chat.Update(dt, settings, work, bounds, input.JustPressed);
@@ -373,16 +526,15 @@ internal sealed class CompanionSession : IDisposable
     public void Dispose()
     {
         disposed = true;
+        CloseSharing();
         events.Received -= OnEvent;
         tray.SettingsRequested -= Open;
         tray.ChatRequested -= Invite;
         tray.VolumeRequested -= OpenSound;
         tray.MuteRequested -= ToggleMute;
-        Stop();
-        listing?.Cancel();
-        listing?.Dispose();
-        compiling?.Cancel();
-        compiling?.Dispose();
+        tray.CancelRequested -= Cancel;
+        tray.Changed -= PermissionsChanged;
+        Revoke();
         client.Dispose();
     }
 }

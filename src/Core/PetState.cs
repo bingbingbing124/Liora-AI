@@ -25,6 +25,7 @@ public sealed record PetState
     public bool WindowsEnabled { get; init; } = true;
     public bool InteractionEnabled { get; init; } = true;
     public bool Autonomous { get; init; } = true;
+    public bool Quiet { get; init; }
     public bool StartWithWindows { get; init; }
     public SavedPosition? Position { get; init; }
     [JsonExtensionData] public Dictionary<string, JsonElement>? Other { get; init; }
@@ -88,7 +89,7 @@ public sealed partial class PetMotion
 {
     public SavedPosition? SavePosition()
     {
-        if (desktop == null || !Grounded || Dragging || Busy || Navigating) return null;
+        if (desktop == null || !Grounded || Dragging || Busy || Navigating || !DesktopRecovery.Writable(Center)) return null;
         var m = desktop.Nearest(Center);
         var work = m.Work;
         if (work.X.Length <= 0 || work.Y.Length <= 0) return null;

@@ -29,7 +29,14 @@ public sealed record AiSettings
     public int MaxTokens { get; init; } = 1024;
     public bool Short { get; init; } = true;
     public int Limit { get; init; } = 30;
-    public bool Vision { get; init; } = true;
+    // Older readers must not turn persistent chat permission into automatic screen capture.
+    public int SharingVersion { get; init; } = 1;
+    [JsonPropertyName("vision")] public bool LegacyVision => false;
+    [JsonPropertyName("shareScreen")] public bool Vision { get; init; }
+    public bool Titles { get; init; }
+    public bool ShareState { get; init; }
+    [JsonIgnore] public bool Automatic { get; init; }
+    [JsonIgnore] public bool OfferingOnly { get; init; }
     public int Minutes { get; init; }
     public bool Reactions { get; init; } = true;
     public int Volume { get; init; } = 32;
@@ -79,22 +86,41 @@ public sealed record ApiEndpoints(Uri Models, Uri Chat)
 
 public sealed class AiConfigFile(string file, Func<string, string> protect, Func<string, string> unprotect)
 {
+    bool preserve;
     static readonly JsonSerializerOptions Format = new(JsonSerializerDefaults.Web)
         { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     public AiSettings Load()
     {
         if (!File.Exists(file)) return new();
-        var s = (JsonSerializer.Deserialize<AiSettings>(File.ReadAllBytes(file), Format) ?? throw new JsonException()).Normalize();
-        return s with { Key = string.IsNullOrEmpty(s.ProtectedKey) ? "" : unprotect(s.ProtectedKey), ProtectedKey = "" };
+        // Any parse, version or DPAPI failure leaves the original read-only for this session.
+        preserve = true;
+        if (new FileInfo(file).Length > 2_097_152) throw new JsonException();
+        using var json = JsonDocument.Parse(File.ReadAllBytes(file));
+        if (json.RootElement.ValueKind != JsonValueKind.Object) throw new JsonException();
+        bool legacy = !json.RootElement.TryGetProperty("sharingVersion", out var version);
+        if (!legacy && (version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var v) || v != 1))
+            throw new JsonException();
+        var s = (json.RootElement.Deserialize<AiSettings>(Format) ?? throw new JsonException()).Normalize();
+        if (legacy) s = s with { Vision = false, Titles = false, ShareState = false };
+        var loaded = s with { Key = string.IsNullOrEmpty(s.ProtectedKey) ? "" : unprotect(s.ProtectedKey), ProtectedKey = "" };
+        preserve = false;
+        return loaded;
     }
     public void Save(AiSettings value)
     {
+        if (preserve || value.SharingVersion != 1) throw new InvalidDataException();
         var s = value.Normalize();
         var copy = s with { ProtectedKey = s.Key.Length == 0 ? "" : protect(s.Key) };
         var temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(copy, Format));
+            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(copy, Format);
+            if (bytes.Length > 2_097_152) throw new InvalidDataException();
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes);
+                stream.Flush(true);
+            }
             File.Move(temp, file, true);
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }

@@ -52,6 +52,7 @@ public sealed record PetMemory(DateTimeOffset FirstMetAt, DateTimeOffset LastInt
                 return i;
         return -1;
     }
+    // v0.2 compatibility only. Combined timestamps cannot identify rough handling.
     public float Grudge(DateTimeOffset now)
     {
         int i = Trigger(RecentGrabShakeEvents, now);
@@ -72,7 +73,7 @@ public sealed record PetMemory(DateTimeOffset FirstMetAt, DateTimeOffset LastInt
     public Weights Drift(bool enabled)
     {
         if (!enabled) return Weights.Zero;
-        double gentle = (double)TotalPats + TotalChats, rough = (double)TotalGrabs + TotalShakes;
+        double gentle = (double)TotalPats + TotalChats, rough = TotalShakes;
         float affinity = (float)((gentle - rough) / (160 + gentle + rough));
         return new(-.16f * affinity, .25f * affinity, -.20f * affinity, 0, 0, 0);
     }
@@ -89,7 +90,6 @@ public sealed record PetMemory(DateTimeOffset FirstMetAt, DateTimeOffset LastInt
     public int Days(DateTimeOffset now) => Math.Max(1, (int)(now - FirstMetAt).TotalDays + 1);
     public string Impression(DateTimeOffset now, bool mood = true)
     {
-        if (mood && Grudge(now) > 0) return "刚被连续抓甩，有点小记仇";
         if (mood && Neglected(now)) return "超过半小时没被理会，有点想念";
         if (TotalPats > 0 && TotalPats >= TotalChats) return "常被温柔摸头";
         if (TotalChats > 0) return "常和玩家聊天";

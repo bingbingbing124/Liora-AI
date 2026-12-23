@@ -12,10 +12,11 @@ internal sealed partial class SettingsPanel
 {
     readonly Window window, sound;
     readonly float dpi;
-    readonly CheckBox enabled = new() { Text = "启用 AI 陪伴" }, vision = new() { Text = "开启识图 / 桌面感知" },
+    readonly CheckBox enabled = new() { Text = "启用 AI 陪伴" }, vision = new() { Text = "发送活动屏幕截图" },
         context = new() { Text = "保留上下文" }, reactions = new() { Text = "互动后偶尔吐槽（至少间隔 2 分钟）" },
         brief = new() { Text = "限制短句回复" }, mute = new() { Text = "静音" }, trayMute = new() { Text = "静音" };
-    readonly CheckBox quickVision = new() { Text = "发送活动屏幕截图" };
+    readonly CheckBox titles = new() { Text = "发送过滤后的窗口标题与进程名" },
+        shareState = new() { Text = "分享心情、精力、最近互动类型与熟悉程度" };
     readonly LineEdit url = new() { PlaceholderText = "https://api.example.com" },
         key = new() { Secret = true, PlaceholderText = "仅在本机用户目录加密保存" },
         model = new() { PlaceholderText = "可直接输入模型名" }, name = new();
@@ -35,6 +36,12 @@ internal sealed partial class SettingsPanel
     int selected;
     bool loading;
     public bool Open => window.Visible || sound.Visible;
+    public bool Authorized => window.Visible && enabled.ButtonPressed;
+    public event Action? AuthorizationChanged;
+    void Invalidate()
+    {
+        if (!loading && window.Visible) AuthorizationChanged?.Invoke();
+    }
     public bool Querying { get => fetch.Disabled; set => fetch.Disabled = value; }
 
     static HSlider Slider() => Grow(new HSlider { MinValue = 0, MaxValue = 100, Step = 1, CustomMinimumSize = new(110, 30) });
@@ -81,6 +88,18 @@ internal sealed partial class SettingsPanel
         trayMute.Toggled += _ => SoundEdited();
         var root = Content(window, 22);
         root.AddChild(Row(Grow(Text("Liora   /   AI 陪伴", 22, Plum)), enabled));
+        enabled.Toggled += on =>
+        {
+            if (loading) return;
+            Invalidate();
+            Notice(on ? "获取模型会发送密钥，人设生成会发送所选人设。保存后聊天和已开启的主动请求可能产生费用。" :
+                "已取消在途请求。保存即可关闭 AI，取消设置将恢复原开关。");
+        };
+        context.Toggled += _ => Invalidate();
+        reactions.Toggled += _ => Invalidate();
+        model.TextChanged += _ => Invalidate();
+        prompt.TextChanged += Invalidate;
+        memoryEnabled.Toggled += _ => Invalidate();
         var nav = new HBoxContainer();
         root.AddChild(nav);
         var scroll = new ScrollContainer { HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled, SizeFlagsVertical = Control.SizeFlags.ExpandFill };
@@ -115,23 +134,31 @@ internal sealed partial class SettingsPanel
         api.AddChild(Field("模型", model, Row(models, fetch)));
         api.AddChild(Row(Text("思考强度"), Grow(effort), Text("最大输出 tokens"), tokens));
         api.AddChild(Row(context, count, Text("条"), Grow(new Control()), Button("清空对话记忆", clear)));
-        api.AddChild(Row(brief, limit, Text("字以内"), Grow(new Control()), quickVision));
-        quickVision.Toggled += on => vision.SetPressedNoSignal(on);
-        vision.Toggled += on => quickVision.SetPressedNoSignal(on);
-        api.AddChild(Hint("启用后，对话、时间、进程和过滤后的窗口标题将发往下方服务。勾选识图还会发送活动屏幕截图。"));
+        api.AddChild(Row(brief, limit, Text("字以内")));
+        foreach (var option in new[] { vision, titles, shareState }) option.Toggled += _ => Invalidate();
+        api.AddChild(Hint("密钥仅用于所选服务的身份验证。启用后发送人设、对话、时间、姿态与可用动作。可在「感知与声音」分别开关标题、截图和相处状态。"));
+        api.AddChild(Hint("「相处记忆」默认随聊天发送相识天数、印象和纸条，可单独关闭。勿填密码。"));
         models.ItemSelected += i => { if (i > 0) model.Text = models.GetItemText((int)i); };
         provider.ItemSelected += i =>
         {
             if (loading) return;
+            Invalidate();
+            ResetSharing();
             url.Editable = i == 0;
             key.Clear();
             url.Text = i == 1 ? AiSettings.DeepSeek : "";
             model.Clear();
             Endpoints();
         };
+        void ResetSharing()
+        {
+            vision.ButtonPressed = titles.ButtonPressed = shareState.ButtonPressed = false;
+        }
         string? boundAuthority = null;
         url.TextChanged += _ =>
         {
+            Invalidate();
+            if (!loading) ResetSharing();
             var authority = ApiEndpoints.Parse(url.Text)?.Chat.Authority;
             if (boundAuthority != null && !string.Equals(boundAuthority, authority, StringComparison.OrdinalIgnoreCase))
             {
@@ -143,10 +170,16 @@ internal sealed partial class SettingsPanel
         window.VisibilityChanged += () =>
         {
             boundAuthority = window.Visible ? ApiEndpoints.Parse(url.Text)?.Chat.Authority : null;
-            if (!window.Visible) key.Text = "";
+            if (!window.Visible) { AuthorizationChanged?.Invoke(); key.Text = ""; }
         };
         key.TextChanged += _ =>
         {
+            Invalidate();
+            if (!loading)
+            {
+                ResetSharing();
+                Notice("请核对服务地址。「感知与声音」可单独开启截图、标题和相处状态。保存后持续生效，随时可关。");
+            }
             boundAuthority = ApiEndpoints.Parse(url.Text)?.Chat.Authority;
             ClearModels();
         };
@@ -167,12 +200,16 @@ internal sealed partial class SettingsPanel
         people.ItemSelected += i => { Remember(); SelectPerson((int)i); };
         BuildProfile(pages[2], pages[3], compile);
         var sense = pages[4];
-        sense.AddChild(Text("桌面观察", 18, Plum));
+        sense.AddChild(Text("聊天与手动观察", 18, Plum));
+        sense.AddChild(titles);
         sense.AddChild(vision);
-        sense.AddChild(Hint("开启识图后会将活动屏幕压缩为内存 JPEG，发送至所选服务。标题黑名单无法识别画面中的全部隐私。关闭识图仍会发送时间、进程、窗口标题和桌宠状态。"));
+        sense.AddChild(Hint("截图包含前台所在的整块屏幕，即使关闭标题也可能拍到文字。检测到密码框、敏感标题或状态不明时跳过桌面内容。无法识别所有网页或画面隐私，处理敏感内容前请关闭。"));
+        sense.AddChild(shareState);
+        sense.AddChild(Hint("三项默认关闭，保存后持续生效。相处状态仅含概况，不含原文和次数。更换地址或密钥后需重新选择。"));
+        sense.AddChild(Text("主动陪伴", 18, Plum));
         sense.AddChild(Row(Text("主动观察"), Grow(interval), Button("立即观察发言一次", () => Apply(true))));
         sense.AddChild(reactions);
-        sense.AddChild(Hint("测试会保存并收起设置。全屏、锁屏、隐藏或离开电脑 10 分钟后暂停主动观察。"));
+        sense.AddChild(Hint("定时与吐槽不附桌面内容、聊天记录或纸条，共用每小时 6 轮额度。安静时暂停。立即观察会保存并收起设置，按上方开关请求一次。"));
         sense.AddChild(new HSeparator());
         sense.AddChild(Row(Grow(Text("气泡声音", 18, Plum)), mute));
         sense.AddChild(Row(volume, percent));
@@ -221,7 +258,9 @@ internal sealed partial class SettingsPanel
         tokens.Value = s.MaxTokens;
         brief.ButtonPressed = s.Short;
         limit.Value = s.Limit;
-        quickVision.ButtonPressed = vision.ButtonPressed = s.Vision;
+        vision.ButtonPressed = s.Vision;
+        titles.ButtonPressed = s.Titles;
+        shareState.ButtonPressed = s.ShareState;
         reactions.ButtonPressed = s.Reactions;
         interval.Select(Array.IndexOf(AiSettings.Intervals, s.Minutes));
         personas.Clear();
@@ -272,12 +311,14 @@ internal sealed partial class SettingsPanel
             Enabled = enabled.ButtonPressed, Official = provider.Selected == 1, BaseUrl = url.Text,
             Key = key.Text, Model = model.Text, Effort = efforts[effort.Selected], Context = context.ButtonPressed,
             HistoryCount = (int)count.Value, MaxTokens = (int)tokens.Value, Short = brief.ButtonPressed, Limit = (int)limit.Value,
-            Vision = vision.ButtonPressed, Minutes = AiSettings.Intervals[interval.Selected], Reactions = reactions.ButtonPressed,
+            Vision = vision.ButtonPressed, Titles = titles.ButtonPressed, ShareState = shareState.ButtonPressed,
+            Minutes = AiSettings.Intervals[interval.Selected], Reactions = reactions.ButtonPressed,
             Volume = (int)volume.Value, Mute = mute.ButtonPressed, Personas = personas.ToArray(), Selected = selected
         }.Normalize();
     }
     void Fetch()
     {
+        if (!Authorized) { Notice("请先确认联网范围并勾选「启用 AI 陪伴」。"); return; }
         var s = Draft();
         if (s.Api == null || s.Key == "") { Notice("请先填写有效的地址和 API Key。"); return; }
         list(s);
@@ -285,9 +326,9 @@ internal sealed partial class SettingsPanel
     void Apply(bool observe)
     {
         var s = Draft();
-        if (personas.Any(p => p.Name == "" || p.Prompt == "")) { Notice("请补全人设名称和提示词。"); return; }
+        if (s.Enabled && personas.Any(p => p.Name == "" || p.Prompt == "")) { Notice("请补全人设名称和提示词。"); return; }
         if ((observe || s.Enabled) && !s.Ready) { Notice("请启用 AI 并填写有效地址、密钥和模型。"); return; }
-        if (s.BaseUrl != "" && s.Api == null) { Notice("地址需要 HTTPS 或本机 HTTP，不能含查询参数。"); return; }
+        if (s.Enabled && s.BaseUrl != "" && s.Api == null) { Notice("地址需要 HTTPS 或本机 HTTP，不能含查询参数。"); return; }
         save(s, observe);
     }
     public void Hide() => window.Hide();

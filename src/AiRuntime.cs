@@ -15,7 +15,8 @@ public partial class Main
     {
         try
         {
-            ai = new CompanionSession(this, platform!, tray!, body, events, PhysicalState);
+            ai = new CompanionSession(this, platform!, tray!, body, events, PhysicalState, director)
+                { Trace = OS.GetCmdlineUserArgs().Contains("--trace-companion") };
         }
         catch (Exception e) { DisableCompanion(e); }
     }
@@ -28,18 +29,27 @@ public partial class Main
     }
     string PhysicalState() => $"姿态 {animation.State}，物理 {animation.Physics}，行动 {body.Mode}，习惯 {body.Habit}，" +
         $"互动 {body.Play}，抓取 {body.Grip.Part}，倒挂 {body.Inversion:F1}，探头 {body.PeekPhase}，" +
-        $"脚下 {(body.Elevated ? "窗口" : body.Grounded ? "任务栏" : "无支撑")}，位置 ({body.Center.X:F0},{body.Center.Y:F0})，" +
-        $"速度 ({body.Velocity.X:F0},{body.Velocity.Y:F0})，能量 {brain.Energy:P0}，" +
+        $"脚下 {(body.Elevated ? "窗口" : body.Grounded ? "任务栏" : "无支撑")}，" +
         $"允许窗口互动 {tray!.WindowsEnabled}，允许调皮 {tray.MischiefEnabled}，允许鼠标互动 {tray.InteractionEnabled}";
     void TickCompanion(double now, float dt, Point cursor)
     {
         if (ai == null) return;
         try
         {
+            ai.Quiet = Quiet;
+            ai.Cursor = cursor;
+            ai.Emotion = emotion;
+            ai.Energy = brain.Energy;
             ai.Tick(now, dt, input);
+            if (ai.Focused && !Quiet && !ai.UserBusy && tray!.Autonomous && director.Current == null &&
+                !ai.Actions.Locked(now) && !touch.Pressed && pendingAction == null && now >= manualUntil &&
+                body.CanResize && body.Habit == Core.Habit.None && body.Mode != Core.Travel.Sit)
+                director.Start("sit", Core.ActionSource.Autonomous, now, body, () => { body.Choose(Core.Travel.Sit); return true; });
+            if (ai.UserBusy && director.Story != null) director.Interrupt("用户打开对话或设置");
             if (!ai.Running || touch.Pressed || pendingAction.HasValue) return;
             ai.Actions.Tick(now, body, input, tray!.WindowsEnabled, tray.InteractionEnabled, cursor,
-                desktopCenter.Y - animation.Head.Y, intent => Perform(intent, cursor, true, aiRequest: true), animation.HappyTail);
+                desktopCenter.Y - animation.Head.Y, intent => Perform(intent, cursor, true, aiRequest: true), animation.HappyTail,
+                Quiet || ai.Focused);
         }
         catch (Exception e) { DisableCompanion(e); }
     }

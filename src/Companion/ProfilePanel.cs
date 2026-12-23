@@ -26,6 +26,7 @@ internal sealed partial class SettingsPanel
     {
         generate = Button("根据人设生成行为权重", () =>
         {
+            if (!Authorized) { Notice("请先确认联网范围并勾选「启用 AI 陪伴」。"); return; }
             if (prompt.Text.Trim().Length == 0 || personas.Where((p, i) => i != selected).Any(p => p.Prompt == "" || p.Name == "") ||
                 name.Text.Trim() == "") { Notice("请先补全人设名称和提示词。"); return; }
             var draft = Draft();
@@ -67,8 +68,8 @@ internal sealed partial class SettingsPanel
 
         journal.AddChild(Text("印象小账本", 18, Plum));
         journal.AddChild(ledger);
-        journal.AddChild(Row(Button("重置相处记录", () => SaveJournal(profile.Memory.Reset(DateTimeOffset.Now))),
-            Grow(Hint("只重置统计和相处变化，保留相识日期、纸条与配方。"))));
+        journal.AddChild(Row(Button("重置相处记录", () => JournalResult(profile.ResetHistory(DateTimeOffset.Now))),
+            Grow(Hint("重置统计、情绪和相处变化，保留相识日期、纸条与配方。"))));
         journal.AddChild(new HSeparator());
         journal.AddChild(memoryEnabled);
         memoryEnabled.Toggled += on => SaveRecipe(profile.Recipe with { MemoryEnabled = on });
@@ -121,9 +122,10 @@ internal sealed partial class SettingsPanel
         if (string.IsNullOrWhiteSpace(note.Text)) { Notice("请填写纸条内容。"); return; }
         if (SaveJournal(m.AddNote(note.Text))) note.Clear();
     }
-    bool SaveJournal(PetMemory next)
+    bool SaveJournal(PetMemory next) => JournalResult(profile.Update(next, DateTimeOffset.Now));
+    bool JournalResult(bool saved)
     {
-        if (!profile.Update(next, DateTimeOffset.Now)) { Notice(profile.Warning); return false; }
+        if (!saved) { Notice(profile.Warning); return false; }
         RefreshJournal();
         RefreshRecipe();
         Notice("相处记录已保存。");
