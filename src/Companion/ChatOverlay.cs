@@ -2,7 +2,6 @@ using System;
 using System.Globalization;
 using System.Text;
 using DesktopPet.Core.Ai;
-using DesktopPet.Platform.Windows;
 using DesktopPet.World;
 using Godot;
 using static DesktopPet.Companion.Ui;
@@ -12,106 +11,40 @@ namespace DesktopPet.Companion;
 
 internal sealed class ChatOverlay
 {
-    sealed class Bubble
-    {
-        public readonly Window Window;
-        public readonly PanelContainer Surface = new();
-        readonly StyleBoxFlat surfaceStyle = Box(new Color("fffaf0"), 39, 18, 10, new Color("dbceed"));
-        public readonly Label Caption = Text("", 13, Plum), Line = Text("", 17);
-        public readonly BubbleWindow Click = new();
-        public readonly Label Glyph = Text("", 17);
-        Vector2I hitRegionSize;
-        public void Settle()
-        {
-            Line.VisibleCharacters = -1;
-            Glyph.Hide();
-        }
-        public DesktopRect? Rect;
-        public Bubble(Node owner, Theme style, float dpi)
-        {
-            Window = Native(owner, "Liora", new((int)(314 * dpi), (int)(78 * dpi)), style, true, true);
-            Window.ContentScaleFactor = dpi;
-            Surface.AddThemeStyleboxOverride("panel", surfaceStyle);
-            var stack = new VBoxContainer();
-            stack.AddThemeConstantOverride("separation", 3);
-            Surface.AddChild(stack);
-            stack.AddChild(Row(Grow(Caption), Text("对话  ›", 13, Subtle)));
-            Line.AutowrapMode = TextServer.AutowrapMode.WordSmart;
-            Line.MaxLinesVisible = 3;
-            Line.CustomMinimumSize = new Vector2(274, 22);
-            Line.AddThemeConstantOverride("line_spacing", 0);
-            Line.VisibleCharactersBehavior = TextServer.VisibleCharactersBehavior.CharsAfterShaping;
-            stack.AddChild(Line);
-            Line.AddChild(Glyph);
-            Glyph.Hide();
-            Fill(Window, Surface);
-        }
-        public void FitHeight()
-        {
-            int lines = Math.Clamp(Line.GetLineCount(), 1, 3);
-            int logicalHeight = 47 + lines * 23;
-            var size = new Vector2I((int)(314 * Window.ContentScaleFactor),
-                (int)(logicalHeight * Window.ContentScaleFactor));
-            if (Window.Size != size) Window.Size = size;
-            surfaceStyle.SetCornerRadiusAll(logicalHeight / 2);
-        }
-        public void Place(DesktopRect? rect, float opacity, Point? position = null)
-        {
-            Rect = rect;
-            if (rect == null) { Hide(); return; }
-            FitHeight();
-            var p = position ?? rect.Value.Min;
-            var pos = new Vector2I((int)p.X, (int)p.Y);
-            if (Window.Position != pos) Window.Position = pos;
-            Surface.Modulate = new Color(1, 1, 1, opacity);
-            if (!Window.Visible)
-            {
-                Window.Show();
-                Click.Attach(Window);
-                // Clip the native hit region as well as the drawn corners.
-            }
-            if (hitRegionSize != Window.Size)
-            {
-                hitRegionSize = Window.Size;
-                float w = Window.Size.X, h = Window.Size.Y, r = h * .5f;
-                Window.MousePassthroughPolygon = [new(r, 0), new(w-r, 0), new(w, r), new(w, h-r),
-                    new(w-r,h), new(r,h), new(0,h-r), new(0,r)];
-            }
-        }
-        public void Hide()
-        {
-            if (Window.Visible) Window.Hide();
-            Click.Clicked = false;
-            Rect = null;
-        }
-    }
-
     readonly Window editor;
     readonly LineEdit field = Grow(new LineEdit { PlaceholderText = "想和我说什么？", MaxLength = 4096 });
     readonly Action<string> send;
     readonly BubbleVoice voice;
     readonly float dpi;
-    Bubble front, old;
-    DesktopRect? start;
-    float age, previousAge = 10, delay, bounce;
-    bool complete, speaking, requestInput, lostFocus;
+    readonly ChatBubble activeReply, activePrompt;
+    readonly ChatHistory history = new();
+    readonly Lazy<HistoryPanel> panel;
+    bool isHistoryOpen;
+    BubblePlacementState placement;
+    float age, promptAge, replyAge, delay, bounce;
+    bool waiting, automaticBubble, requestInput, lostFocus;
     int offset, characters;
     string target = "";
-    bool automaticBubble;
+#if DEBUG
+    internal int ReviewCount => history.Entries.Count;
+#endif
+    public string Nickname { get; set; } = Persona.DefaultNickname;
     public bool Editing => editor.Visible;
-    public bool FullyShown(string text) => target == text && !Revealing && front.Rect != null &&
-        front.Window.Visible && front.Surface.Modulate.A > .9f && front.Line.Text == text;
+    public bool FullyShown(string text) => target == text && !Revealing && activeReply.Shown &&
+        activeReply.Line.Text == text;
     public event Action? CancelRequested;
     public bool Revealing => target.Length > 0 && (offset < target.Length || delay > 0);
-    public bool Visible => Editing || target != "" || front.Rect != null || old.Rect != null || requestInput;
-    public bool Animating => requestInput || Editing || target != "" && (age < .25f || offset < target.Length || age > 9) || previousAge < 4.6f;
+    public bool Visible => Editing || waiting || target != "" || requestInput;
+    public bool Animating => requestInput || Editing || waiting || Revealing ||
+        target != "" && (replyAge < .2f || age >= 9.7f);
     public ChatOverlay(Node owner, Theme style, float dpi, Action<string> send)
     {
         this.dpi = dpi;
         this.send = send;
         voice = new(owner);
-        front = new(owner, style, dpi);
-        old = new(owner, style, dpi);
+        panel = new(() => new HistoryPanel(owner, style, dpi));
+        activeReply = new(owner, style, dpi, prompt: false);
+        activePrompt = new(owner, style, dpi, prompt: true);
         editor = Native(owner, "与 Liora 聊天", new((int)(314 * dpi), (int)(64 * dpi)), style, true);
         editor.ContentScaleFactor = dpi;
         var box = new PanelContainer();
@@ -125,6 +58,7 @@ internal sealed class ChatOverlay
         {
             if (e is InputEventKey { Pressed: true, Keycode: Key.Escape })
             {
+                CloseHistory();
                 lostFocus = true;
                 CancelRequested?.Invoke();
             }
@@ -137,107 +71,122 @@ internal sealed class ChatOverlay
         if (value == "") return;
         field.Clear();
         editor.Hide();
-        EndStream();
-        var clean = new ReplyFilter();
-        clean.Feed(value);
-        if (clean.VisibleText != "" && !SharingPolicy.Confidential(value)) Begin(clean.VisibleText, "你", false);
         send(value);
     }
+
     public void Invite()
     {
-        if (!Editing && target == "") Begin("点这里，跟我说句话吧。", "Liora", false);
+        if (!Editing && !waiting && target == "") ShowNotice("点这里，跟我说句话吧。", Nickname);
     }
-    public void Clear()
+
+    public void CloseHistory()
     {
-        front.Hide();
-        old.Hide();
-        front.Line.Text = old.Line.Text = front.Glyph.Text = old.Glyph.Text = "";
-        previousAge = 10;
+        if (!isHistoryOpen) return;
+        isHistoryOpen = false;
+        panel.Value.Hide();
+        activeReply.HighlightHistory(false);
+    }
+
+    void Dismiss()
+    {
+        CloseHistory();
+        activeReply.Hide();
+        activeReply.SetReply(Nickname, false);
+        activePrompt.SetPrompt("");
         target = "";
+        placement = default;
+        waiting = automaticBubble = false;
+        age = delay = bounce = 0;
+        voice.Stop();
+    }
+
+    public void Clear(bool forgetHistory = true)
+    {
+        Dismiss();
+        if (forgetHistory) history.Clear();
         field.Clear();
         editor.Hide();
-        voice.Stop();
         requestInput = false;
-        speaking = false;
     }
-    public void Begin(string text, string who, bool reply)
+
+    // Start only after the existing session accepts the send and cancels its predecessor.
+    public void WaitForReply(string text, bool reviewable = true)
     {
+        var clean = new ReplyFilter();
+        clean.Feed(text);
+        string prompt = clean.VisibleText;
+        activePrompt.SetPrompt(prompt);
+        if (reviewable) history.Add(HistoryRole.User, prompt, DateTimeOffset.Now);
+        activeReply.SetReply(Nickname, true);
+        target = "";
         automaticBubble = false;
-        if (front.Rect != null && front.Line.Text != "")
-        {
-            (old, front) = (front, old);
-            if (old.Line.Size.X > 100) old.Line.LinesSkipped = Math.Max(0, old.Line.GetLineCount() - 3);
-            old.Settle();
-            start = old.Rect;
-            previousAge = 0;
-        }
-        front.Caption.Text = who;
-        front.Line.Text = reply ? "" : text;
-        front.Line.LinesSkipped = 0;
-        front.Settle();
-        age = delay = bounce = 0;
-        if (reply) delay = .16f;
-        target = text;
-        characters = 0;
-        offset = reply ? 0 : text.Length;
-        complete = !reply;
-        speaking = reply;
+        waiting = true;
+        age = promptAge = bounce = delay = 0;
+        activeReply.FitReply();
     }
+
+    public void CancelWait()
+    {
+        if (waiting) Dismiss();
+    }
+
+    public void ShowNotice(string text, string title)
+    {
+        activePrompt.SetPrompt("");
+        activeReply.SetReply(title, false);
+        activeReply.Line.Text = target = text;
+        activeReply.FitReply();
+        offset = text.Length;
+        waiting = automaticBubble = false;
+        age = delay = bounce = 0;
+        replyAge = .2f;
+    }
+
     public void SilenceAutomatic()
     {
-        if (!automaticBubble) return;
-        automaticBubble = speaking = false;
-        target = "";
-        front.Hide();
-        voice.Stop();
+        if (automaticBubble) Dismiss();
     }
-    public void Receive(string text, bool final, bool automatic = false)
+
+    // Only validated, complete messages reach the overlay. Reveal remains local.
+    public void Receive(string text, bool automatic, bool reviewable = true)
     {
-        if (text == "")
-        {
-            if (speaking) { front.Hide(); target = ""; speaking = false; voice.Stop(); }
-            return;
-        }
-        if (!speaking) Begin(text, "Liora", true);
+        if (text == "") { CancelWait(); return; }
+        if (reviewable) history.Add(HistoryRole.Liora, text, DateTimeOffset.Now);
+        if (automatic || !waiting) activePrompt.SetPrompt("");
+        activeReply.SetReply(Nickname, false);
+        waiting = false;
         automaticBubble = automatic;
         target = text;
-        complete = final;
+        offset = characters = 0;
+        age = replyAge = delay = bounce = 0;
     }
-    public void EndStream() { speaking = false; complete = true; }
+
     public void StopAudio() => voice.Stop();
     public void CancelPlayback()
     {
         voice.Stop();
         if (!Revealing) return;
-        target = front.Line.Text;
+        target = activeReply.Line.Text;
+        if (target == "") { Dismiss(); return; }
         offset = target.Length;
         delay = bounce = 0;
-        front.Settle();
-        EndStream();
+        activeReply.Settle();
     }
 
     void Reveal(float dt, AiSettings settings)
     {
         delay -= dt;
         bounce -= dt;
+        replyAge += dt;
+        activeReply.Line.Modulate = new Color(1, 1, 1, Mathf.SmoothStep(0, .14f, replyAge));
         if (offset < target.Length && delay <= 0)
         {
             string glyph = StringInfo.GetNextTextElement(target, offset);
             offset += glyph.Length;
-            front.Settle();
-            front.Line.Text = target[..offset];
-            if (front.Line.Size.X > 100)
-                front.Line.LinesSkipped = Math.Max(0, front.Line.GetLineCount() - 3);
-            var bounds = front.Line.GetCharacterBounds(characters);
-            if (bounds.HasArea() && !string.IsNullOrWhiteSpace(glyph))
-            {
-                front.Line.VisibleCharacters = characters;
-                front.Glyph.Text = glyph;
-                front.Glyph.ResetSize();
-                front.Glyph.Position = bounds.Position;
-                front.Glyph.PivotOffset = bounds.Size * .5f;
-                front.Glyph.Show();
-            }
+            activeReply.Settle();
+            activeReply.Line.Text = target[..offset];
+            activeReply.FitReply();
+            activeReply.Pop(glyph, characters);
             foreach (var rune in glyph.EnumerateRunes()) characters++;
             bool question = glyph is "?" or "？";
             bool punctuation = char.IsPunctuation(glyph, 0);
@@ -245,29 +194,25 @@ internal sealed class ChatOverlay
             delay = punctuation ? .19f : .062f;
             bounce = .063f;
         }
-        if (complete && offset >= target.Length) age += dt;
-        if (front.Line.Size.X > 100)
-            front.Line.LinesSkipped = Math.Max(0, front.Line.GetLineCount() - 3);
-        if (bounce <= 0) front.Settle();
-        else if (front.Glyph.Visible)
-        {
-            float pop = MathF.Sin(MathF.PI * bounce / .063f);
-            front.Glyph.Scale = Vector2.One * (1 + .15f * pop);
-            front.Glyph.Position = front.Line.GetCharacterBounds(front.Line.VisibleCharacters).Position - Vector2.Down * (3 * pop);
-        }
+        activeReply.AnimateGlyph(bounce);
     }
 
-    public void Update(float dt, AiSettings settings, DesktopRect work, DesktopRect body, bool outsidePress)
+    public void Update(float dt, AiSettings settings, DesktopRect work, DesktopRect body, float headX, bool outsidePress, Vector2I mouse, bool escape = false)
     {
-        if (front.Click.Clicked || old.Click.Clicked)
+        bool toggle = activeReply.HistoryClicked;
+        bool clicked = !toggle && (activeReply.Clicked || activePrompt.Clicked);
+        bool outside = outsidePress && isHistoryOpen && !activeReply.Hovered(mouse) && !panel.Value.Contains(mouse);
+        if (escape || clicked || outside || isHistoryOpen && toggle)
+            CloseHistory();
+        else if (!isHistoryOpen && (toggle || activeReply.WheelUp || activePrompt.WheelUp))
         {
-            front.Click.Clicked = old.Click.Clicked = false;
-            requestInput = settings.Ready;
+            isHistoryOpen = true;
+            activeReply.HighlightHistory(true);
         }
-        if (Editing && (lostFocus || outsidePress && !new Rect2I(editor.Position, editor.Size).HasPoint(DisplayServer.MouseGetPosition())))
+        if (clicked) requestInput = settings.Ready;
+        if (Editing && (lostFocus || outsidePress && !new Rect2I(editor.Position, editor.Size).HasPoint(mouse)))
             editor.Hide();
         lostFocus = false;
-        previousAge += dt;
         float gap = 8 * dpi;
         Point SizeOf(Window window) => new(window.Size.X, window.Size.Y);
         DesktopRect? input = null;
@@ -288,20 +233,46 @@ internal sealed class ChatOverlay
             }
             else editor.Hide();
         }
-        if (target != "")
+
+        if (!waiting && target == "") return;
+        if (!waiting) Reveal(dt, settings);
+        promptAge += dt;
+        bool hovered = activeReply.Hovered(mouse) || activePrompt.Hovered(mouse);
+        // Hover restores full opacity even if the cursor enters during the short exit.
+        if (hovered || isHistoryOpen) age = Math.Min(age, 9.7f);
+        else if (!waiting && !Revealing) age += dt;
+        if (age >= 10) { Dismiss(); return; }
+
+        var upper = activePrompt.Line.Text == "" ? Point.Zero : activePrompt.Size;
+        if (isHistoryOpen)
         {
-            Reveal(dt, settings);
-            if (age >= 10) { target = ""; voice.Stop(); }
+            float room = BubbleLayout.HistoryRoom(work, body, activeReply.Size, input, gap, dpi);
+            panel.Value.Sync(history, room, Nickname);
+            upper = panel.Value.Size;
         }
-        front.FitHeight();
-        var primary = target == "" ? null : BubbleLayout.Place(work, body, SizeOf(front.Window), gap, input);
-        front.Place(primary, 1 - Mathf.SmoothStep(9, 10, age));
-        if (previousAge < 4.6f && start is { } from && primary != null)
+        var layout = BubbleLayout.Dialogue(work, body, headX, activeReply.Size,
+            upper, gap, input, activeReply.Rect, dt, placement);
+        if (isHistoryOpen && layout.Prompt == null) CloseHistory();
+        placement = layout.State;
+        float exit = Mathf.SmoothStep(9.7f, 10, age);
+        float enter = Mathf.SmoothStep(0, .2f, promptAge);
+        float top = layout.Prompt?.Top ?? layout.Reply?.Top ?? work.Top;
+        float limit = work.Top;
+        if (layout.Reply is { } reply)
         {
-            var previous = BubbleLayout.Place(work, body, SizeOf(old.Window), gap, primary, input);
-            float opacity = (1 - .7f * Mathf.SmoothStep(0, .38f, previousAge)) * (1 - Mathf.SmoothStep(3.6f, 4.6f, previousAge));
-            old.Place(previous, opacity, previous is { } dest ? BubbleLayout.Slide(from, dest, body, previousAge / .38f) : null);
+            if (reply.Left < body.Right && reply.Right > body.Left && top >= body.Bottom)
+                limit = Math.Max(limit, body.Bottom);
+            if (input is { } box && reply.Left < box.Right && reply.Right > box.Left && top >= box.Bottom)
+                limit = Math.Max(limit, box.Bottom);
         }
-        else old.Hide();
+        float shift = -Math.Min(top - limit, 6 * dpi * exit);
+        activeReply.Place(layout.Reply, headX, 1 - exit, shift, dt);
+        if (isHistoryOpen && layout.Prompt is { } areaAbove)
+        {
+            activePrompt.Hide();
+            float inset = MathF.Round((activeReply.Size.X - areaAbove.X.Length) / 2);
+            panel.Value.Place(areaAbove with { Left = areaAbove.Left - inset, Right = areaAbove.Right - inset });
+        }
+        else activePrompt.Place(layout.Prompt, headX, enter * (1 - exit), shift + 6 * dpi * (1 - enter), dt);
     }
 }

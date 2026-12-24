@@ -30,6 +30,50 @@ public partial class Main
         }
     }
 
+    [DllImport("user32")] static extern bool ClientToScreen(nint hwnd, ref Vector2I point);
+
+    // Only post to our own isolated, passive test windows. No global mouse or keyboard input.
+    public bool ProbeHistory(string action, Vector2I point)
+    {
+        if (!runtimeProbe || fixtureAnswer == null || ai == null ||
+            !OS.GetCmdlineUserArgs().Any(arg => arg is "--test-history" or "--test-nickname"))
+            return false;
+        var chat = ai.ProbeOverlay;
+        if (action == "clear")
+        {
+            chat.Clear();
+            chat.Invite();
+            return true;
+        }
+        if (action is "fill" or "append")
+        {
+            for (int i = action == "fill" ? 1 : 11; i <= (action == "fill" ? 10 : 11); i++)
+            {
+                chat.WaitForReply($"第 {i} 次散步，走到哪儿了？");
+                chat.Receive(i % 3 == 0 ? "我在窗台上歇一会儿，等你忙完再去下一站。" : $"今天走到第 {i} 扇窗啦。", false);
+            }
+            return true;
+        }
+        if (action is "outside" or "escape" or "hold")
+        {
+            chat.Update(action == "hold" ? 15 : 0, new AiSettings { Mute = true }, new(0,0,1920,1080),
+                new(800,680,1100,1000), 930, action == "outside", point, action == "escape");
+            return chat.Visible;
+        }
+        string title = action is "open" or "header" ? "Liora" : "Liora · 聊天记录";
+        var window = GetChildren().OfType<Window>().FirstOrDefault(w => w.Visible && w.Unfocusable && w.Title == title);
+        if (window == null) return false;
+        nint handle = (nint)DisplayServer.WindowGetNativeHandle(DisplayServer.HandleType.WindowHandle, window.GetWindowId());
+        if (handle == 0) return false;
+        static nint Pack(Vector2I p) => (p.Y << 16) | (p.X & 65535);
+        if (action is "open" or "scroll" or "down")
+        {
+            if (!ClientToScreen(handle, ref point)) return false;
+            return PostMessageW(handle, 0x20A, (action == "down" ? -240 : 240) << 16, Pack(point));
+        }
+        return PostMessageW(handle, 0x201, 1, Pack(point)) && PostMessageW(handle, 0x202, 0, Pack(point));
+    }
+
     sealed class LocalAnswer(string commands) : HttpMessageHandler
     {
         int turn, compilations;
@@ -37,7 +81,7 @@ public partial class Main
         public bool DelayNext;
         public readonly TaskCompletionSource<HttpResponseMessage> Late = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool LateStarted;
-        public bool SawFact, SawImage;
+        public bool SawFact, SawImage, ChatNickname, CompileNickname;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Interlocked.Increment(ref Requests);
@@ -46,6 +90,7 @@ public partial class Main
                 var bytes = body.ReadAsByteArrayAsync(ct).GetAwaiter().GetResult();
                 using var doc = System.Text.Json.JsonDocument.Parse(bytes);
                 string system = doc.RootElement.GetProperty("messages")[0].GetProperty("content").GetString()!;
+                ChatNickname = system.Contains("小霜");
                 SawFact = system.Contains("明天下午答辩") || system.Contains(@"\u7B54\u8FA9");
                 SawImage = System.Text.Encoding.UTF8.GetString(bytes).Contains("data:image/jpeg");
                 Array.Clear(bytes);
@@ -60,6 +105,7 @@ public partial class Main
             {
                 using var doc = System.Text.Json.JsonDocument.Parse(request.Content.ReadAsStringAsync(ct).GetAwaiter().GetResult());
                 var messages = doc.RootElement.GetProperty("messages");
+                CompileNickname = messages[1].GetProperty("content").GetString()!.Contains("小霜");
                 if (messages[0].GetProperty("content").GetString() == Behavior.DayNote.Instruction)
                     return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                     {
@@ -132,12 +178,14 @@ public partial class Main
                 Content = new StringContent("""{"choices":[{"message":{"content":"矜持"}}]}""")
             });
             case "select": ai.ProbeSelection(); return true;
-            case "image": return fixtureAnswer.SawImage && ai.ProbeHistory == 0 && !ai.ProbeWaiting;
+            case "image": return fixtureAnswer.SawImage && ai.ProbeHistory == 0 &&
+                ai.ProbeOverlay.ReviewCount == 0 && !ai.ProbeWaiting;
             case "late":
                 fixtureAnswer.DelayNext = true;
                 ai.ProbeTurn("我想聊聊答辩");
                 return true;
-            case "sent": return Volatile.Read(ref fixtureAnswer.LateStarted) && fixtureAnswer.SawFact;
+            case "sent": return Volatile.Read(ref fixtureAnswer.LateStarted) && fixtureAnswer.SawFact &&
+                ai.ProbeOverlay.ReviewCount == 0;
             case "removed": return ai.ProbeDeleted && !ai.ProbeWaiting && ai.ProbeHistory == 0 &&
                 !ai.Speaking && !ai.OverlayVisible && ai.Mood.Active(Time.GetTicksUsec()/1e6) == Atmosphere.None;
             case "again": ai.ProbeTurn("再聊聊答辩"); return true;
@@ -145,11 +193,43 @@ public partial class Main
             default: return false;
         }
     }
+    // Advance only the isolated overlay, with synthetic window coordinates and no pointer writes.
+    public bool ProbeBubbleTiming()
+    {
+        if (!runtimeProbe || fixtureAnswer == null || ai == null || !OS.GetCmdlineUserArgs().Contains("--test-bubbles"))
+            return false;
+        var chat = ai.ProbeOverlay;
+        var windows = GetChildren().OfType<Window>().Where(w => w.Title == "Liora" && w.Unfocusable).ToArray();
+        if (windows.Length != 2 || windows.Any(w => !w.Visible)) return false;
+        var muted = new AiSettings { Mute = true };
+        void Step(float dt, Vector2I mouse = default) =>
+            chat.Update(dt, muted, new(0, 0, 1920, 1080), new(800, 680, 1100, 1000), 930, false, mouse);
+        Step(.25f);
+        foreach (var w in windows)
+        {
+            Step(12, w.Position + w.Size / 2);
+            if (!chat.Visible || w.GetChild<Control>(0).Modulate.A < .99f) return false;
+        }
+        chat.Receive("。", automatic: true);
+        if (windows[1].Visible) return false;
+        Step(.05f);
+        Step(.25f);
+        if (!chat.FullyShown("。")) return false;
+        Step(9.45f);
+        int top = windows[0].Position.Y;
+        Step(.15f);
+        float alpha = windows[0].GetChild<Control>(0).Modulate.A;
+        if (alpha is < .4f or > .6f || windows[0].Position.Y >= top) return false;
+        Step(.16f);
+        return !chat.Visible && windows.All(w => !w.Visible);
+    }
+
     public bool CheckDialogue(string stage)
     {
         if (!runtimeProbe || fixtureAnswer == null || ai == null) return false;
         switch (stage)
         {
+            case "nickname": return fixtureAnswer.ChatNickname && fixtureAnswer.CompileNickname;
             case "shake":
                 emotion.Observe(new Core.Events.Touched(Core.Gesture.Shake));
                 return emotion.Current.Guard > .7f;

@@ -150,8 +150,7 @@ internal sealed partial class CompanionSession
                 current - item.Due >= TimeSpan.FromDays(1)) return;
             asking = book.Items.Single(x => x.Id == item.Id);
             questionDeadline = now + 20;
-            chat.Receive(asking.Question, true, true);
-            chat.EndStream();
+            chat.Receive(asking.Question, automatic: true, reviewable: false);
             if (Trace) GD.Print($"KEEPSAKE attempt={asking.Attempts}");
         });
     }

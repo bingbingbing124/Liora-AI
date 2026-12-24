@@ -19,12 +19,13 @@ internal sealed partial class SettingsPanel
         shareState = new() { Text = "分享心情、精力、最近互动类型与熟悉程度" };
     readonly LineEdit url = new() { PlaceholderText = "https://api.example.com" },
         key = new() { Secret = true, PlaceholderText = "仅在本机用户目录加密保存" },
-        model = new() { PlaceholderText = "可直接输入模型名" }, name = new();
+        model = new() { PlaceholderText = "可直接输入模型名" }, name = new(),
+        nickname = new() { PlaceholderText = "留空使用 Liora" };
     readonly Label modelsUrl = Hint(""), chatUrl = Hint(""), status = Hint(""), percent = Text(""), trayPercent = Text("");
     readonly OptionButton provider = Options("自定义 OpenAI 兼容中转站", "DeepSeek 官方 (https://api.deepseek.com)"),
         models = Options("选择模型"), effort = Options("关闭", "低 (low)", "中 (medium)", "高 (high)"),
         interval = Options(AiSettings.Intervals.Select(i => i == 0 ? "关闭" : $"{i} 分钟").ToArray()), people = Options();
-    readonly TextEdit prompt = new() { WrapMode = TextEdit.LineWrappingMode.Boundary, CustomMinimumSize = new(0, 236) };
+    readonly TextEdit prompt = new() { WrapMode = TextEdit.LineWrappingMode.Boundary, CustomMinimumSize = new(0, 184) };
     readonly SpinBox count = Number(0, 50), tokens = Number(1, 393216), limit = Number(1, 4096);
     readonly HSlider volume = Slider(), trayVolume = Slider();
     readonly Button fetch;
@@ -99,6 +100,7 @@ internal sealed partial class SettingsPanel
         reactions.Toggled += _ => Invalidate();
         model.TextChanged += _ => Invalidate();
         prompt.TextChanged += Invalidate;
+        nickname.TextChanged += _ => Invalidate();
         memoryEnabled.Toggled += _ => Invalidate();
         var nav = new HBoxContainer();
         root.AddChild(nav);
@@ -193,10 +195,11 @@ internal sealed partial class SettingsPanel
             name.SelectAll();
         })));
         character.AddChild(Field("人设名称", name));
+        character.AddChild(Field("桌宠昵称", nickname));
+        character.AddChild(Hint($"最多 {Persona.NicknameLimit} 字，留空使用 Liora。聊天、主动搭话和生成行为权重时会随人设发送给 API。"));
         character.AddChild(Text("角色提示词", 15, Plum));
         character.AddChild(prompt);
         character.AddChild(personaNotice);
-        character.AddChild(Hint("可直接修改预设。点击保存后，所选人设会用于下一轮对话。"));
         people.ItemSelected += i => { Remember(); SelectPerson((int)i); };
         BuildProfile(pages[2], pages[3], compile);
         var sense = pages[4];
@@ -291,7 +294,7 @@ internal sealed partial class SettingsPanel
         models.Select(index + 1);
         Notice($"获取到 {ids.Length} 个模型，可手动填写。");
     }
-    void Remember() => personas[selected] = new(name.Text.Trim(), prompt.Text.Trim());
+    void Remember() => personas[selected] = new(name.Text.Trim(), prompt.Text.Trim(), Persona.CleanNickname(nickname.Text));
     void SelectPerson(int i)
     {
         people.Clear();
@@ -299,6 +302,7 @@ internal sealed partial class SettingsPanel
         selected = i;
         people.Select(i);
         name.Text = personas[i].Name;
+        nickname.Text = personas[i].Nickname;
         prompt.Text = personas[i].Prompt;
         CheckPersona();
     }
@@ -323,9 +327,18 @@ internal sealed partial class SettingsPanel
         if (s.Api == null || s.Key == "") { Notice("请先填写有效的地址和 API Key。"); return; }
         list(s);
     }
+    bool ValidNicknames(AiSettings s)
+    {
+        if (personas.Any(p => SharingPolicy.Confidential(p.Nickname, s.Key)))
+        { Notice("桌宠昵称可能含有敏感信息，请修改后再试。"); return false; }
+        if (personas.Any(p => p.NicknameTooLong()))
+        { Notice($"桌宠昵称最多 {Persona.NicknameLimit} 个字符，请缩短后再试。"); return false; }
+        return true;
+    }
     void Apply(bool observe)
     {
         var s = Draft();
+        if (!ValidNicknames(s)) return;
         if (s.Enabled && personas.Any(p => p.Name == "" || p.Prompt == "")) { Notice("请补全人设名称和提示词。"); return; }
         if ((observe || s.Enabled) && !s.Ready) { Notice("请启用 AI 并填写有效地址、密钥和模型。"); return; }
         if (s.Enabled && s.BaseUrl != "" && s.Api == null) { Notice("地址需要 HTTPS 或本机 HTTP，不能含查询参数。"); return; }

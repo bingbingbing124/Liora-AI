@@ -1,22 +1,44 @@
 # Liora · Windows x64 发布与验收
 
-## 直接运行
+## 从源码构建
 
-AI 陪伴版双击 `dist\Liora-AI.exe`，请先从托盘退出旧进程。常规发布默认输出 `dist\Liora.exe`。单文件内含 Godot、.NET、角色、纹理、配置和慢跑参考动作。本地行为无需联网，启用 AI 时需能访问配置的服务。运行端无需安装 SDK 或 Godot。分发时请随附 `dist\THIRD_PARTY_NOTICES.txt`，可用同名 `.sha256` 文件核对，例如 `dist\Liora-AI.exe.sha256`。当前构建没有代码签名。
+1. 在 Windows x64 上安装 [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) 和 [Godot 4.7.2 的 .NET 版](https://github.com/godotengine/godot-builds/releases/tag/4.7.2-stable)。
+2. 将 Godot 压缩包中编辑器所在目录的内容解压到工程的 `tools\Godot\`。确认 `Godot_v4.7.2-stable_mono_win64.exe`、同名 `_console.exe` 和 `GodotSharp\` 在同一层。保留 `GodotSharp\Tools\nupkgs\`，工程通过 [NuGet.Config](NuGet.Config) 读取本地 Godot 包。
+3. 在工程根目录打开 PowerShell，执行以下命令。首次还原还需要 NuGet.org，后续可复用本地包缓存。
+
+```powershell
+dotnet build
+dotnet test --no-build --no-restore
+.\tools\Godot\Godot_v4.7.2-stable_mono_win64_console.exe --headless --import --quit
+```
+
+完成后双击 [StartPet.cmd](StartPet.cmd) 启动开发版。若要让启动器自动补齐导入缓存，可在 `tools\Godot\` 新建 `godot.cmd`，内容如下。该目录不随仓库分发。
+
+```bat
+@echo off
+"%~dp0Godot_v4.7.2-stable_mono_win64_console.exe" %*
+exit /b %errorlevel%
+```
+
+## 运行独立包
+
+从 [Releases](https://github.com/bingbingbing124/Liora-AI/releases) 获取对应版本，先从托盘退出旧进程。独立包使用正常用户目录，运行端无需安装 SDK 或 Godot。普通离线行为无需联网，启用 AI 时需能访问配置的服务。当前构建没有代码签名。
+
+`dist\`、`backups\` 和 `.godot\` 仅在本地生成。历史报告中的试用脚本、截图及日志保留在原验证环境中。历史文件名和摘要见[版本核对表](docs/v0.3.0/版本核对.md)。
 
 ## 一键导出
 
-在工程根目录用 PowerShell 执行以下命令。若旧版 EXE 正在运行，先通过它的托盘菜单退出，避免文件被占用。
+在隔离的工程副本根目录运行。脚本会覆盖同名 EXE、校验文件和通用第三方声明。以下示例使用独立测试名，避免覆盖归档版本。
 
 ```powershell
-.\scripts\export_windows.ps1 -Name Liora-AI
-# 保留原文件并单独输出修复版时改用下一条
-# .\scripts\export_windows.ps1 -Name Liora-fixed
+.\scripts\export_windows.ps1 -Name Liora-fixed
 ```
 
 - 构建机需要 .NET 8 SDK 和工程的 `tools\Godot\Godot_v4.7.2-stable_mono_win64.exe`，保留同目录 GodotSharp。脚本也会检查当前用户本地安装的 .NET。
-- 首次缺少模板时从 Godot 官方发布下载匹配的 4.7.2 .NET 模板包（约 1.2 GB）到 `tools\`，校验 SHA-256 并提取 x64 Release。NuGet 依赖和运行库未缓存时也需联网。本机已备齐。
-- 脚本执行 `dotnet build`、`dotnet test`、Godot 无界面导入与 Release 导出。在独立目录启动 EXE 验证骨骼、慢跑、双手接触及睡醒流程，成功后更新 `dist\`。构建日志位于 `.godot\export-<编号>\`。
+- 首次缺少模板时从 Godot 官方发布下载匹配的 4.7.2 .NET 模板包（约 1.2 GB）到 `tools\`，校验 SHA-256 并提取 x64 Release。NuGet 依赖和运行库未缓存时也需联网。
+- 脚本执行 `dotnet build`、`dotnet test`、Godot 无界面导入与 Release 导出。在独立目录启动 EXE 验证骨骼、慢跑、双手接触及睡醒流程。构建日志位于 `.godot\export-<编号>\`。将隔离用户目录放在工程外或 `.godot\` 内，避免编辑器设置随资源进入包内。
+- 成功后输出 `dist\<名称>.exe`、同名 `.exe.sha256` 和 `THIRD_PARTY_NOTICES.txt`。默认名称为 `Liora`。脚本也接受 `Liora-AI-v主.次.补丁`（三段均为数字）。文件名不会同步修改 `project.godot` 里的版本号。
+- 脚本没有自动制作 ZIP。正式整理时另行放入版本化 EXE、匹配的校验文件和第三方声明，核对包内文件名及摘要，再为 ZIP 生成独立 SHA-256。保留已有包和校验记录。
 - 若修改 `config\`、角色或参考动作，请重新打包。导出时 `release_data\` 存放供 CPU 蒙皮和动作重定向读取的原始资源副本。发布前请核对自备资产的分发权限。
 
 ## AI 陪伴的独立测试
@@ -26,6 +48,12 @@ AI 陪伴版双击 `dist\Liora-AI.exe`，请先从托盘退出旧进程。常规
 ```powershell
 godot --audio-driver Dummy --quit-after 500 --script tests/ai_probe.gd -- --smoke-runtime --smoke-ai
 ```
+
+在同一条命令的 `--smoke-ai` 之后追加 `--test-bubbles`，并将帧上限改为 `--quit-after 2000`，可复验连发、延迟回复、悬停、主动台词和退场。使用隔离用户目录和独立测试桌面，确认日志中的三项气泡检查都返回 true。双气泡合图、等待态和长句分别保存在 `.godot/ai-test-pair.png`、`.godot/ai-test-waiting.png` 和 `.godot/ai-test-long-prompt.png`。
+
+用同样的隔离环境和帧上限，将 `--test-bubbles` 换成 `--test-history` 可复验最近 20 条记录。在 Liora 顶栏点「记录」或对气泡向上滚轮展开。面板内滚轮翻看，上翻期间点击「新消息 ↓」可回到最新。再点「记录」、按 Esc 或点击外部收起。点击正文或「回复 ›」仍可唤出输入框。回看队列只在本次进程的内存中，清空对话记忆时同步清空，独立于模型上下文条数。投喂、检索情景记忆的整轮对话和本地回访不会加入回看队列。
+
+在本地更新版 v0.3.2 的「AI 陪伴 → 龙娘人设 → 桌宠昵称」中，每个预设可独立设置最多 16 字的名字，留空使用 Liora。保存后在气泡和记录中显示，随人设一起发给聊天、主动对话及行为权重生成接口。本次保持版本号，旧包与更新包的摘要见[版本核对表](docs/v0.3.0/版本核对.md)。可将上述探针参数换成 `--test-nickname` 验证预设切换、保存、改名、气泡与模拟请求。
 
 仅使用程序内部模拟请求和固定回复，测试图保存在 `.godot/ai-test-*.png`，内容仅来自测试窗口本身。该测试不读取真实 AI 配置、对话或桌面图像。纯 C# 测试用合成像素验证 Windows JPEG 编码。接口与真实服务的可用性、中文输入法候选和实际音色需在使用环境另验。
 

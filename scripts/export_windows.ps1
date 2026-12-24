@@ -1,6 +1,6 @@
 #requires -version 5.1
 [CmdletBinding()]
-param([ValidateSet('Liora','Liora-fixed','Liora-AI')][string]$Name = 'Liora')
+param([ValidatePattern('^Liora(?:-fixed|-AI(?:-v\d+\.\d+\.\d+)?)?$')][string]$Name = 'Liora')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location -LiteralPath $root
@@ -54,17 +54,28 @@ try {
     function Invoke-LioraBuildStep([string]$Program, [string]$Arguments, [string]$LogName, [string]$Directory) {
         $log = Join-Path $temp $LogName
         $argsLine = '--headless --log-file "' + $log + '" ' + $Arguments
-        $process = Start-Process -FilePath $Program -ArgumentList $argsLine -WindowStyle Hidden -WorkingDirectory $Directory -PassThru
-        if (!$process.WaitForExit(300000)) { throw "Timeout. Check $log" }
-        if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $log) -or (Select-String -LiteralPath $log -Pattern '^(SCRIPT )?ERROR:' -Quiet)) {
-            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 30 }
-            throw "Build step failed ($($process.ExitCode)). Check $log"
+        $previousCache = $env:LOCALAPPDATA
+        $previousData = $env:APPDATA
+        try {
+            $env:LOCALAPPDATA = $temp
+            $env:APPDATA = $temp
+            $process = Start-Process -FilePath $Program -ArgumentList $argsLine -WindowStyle Hidden -WorkingDirectory $Directory -PassThru
+            if (!$process.WaitForExit(300000)) { throw "Timeout. Check $log" }
+            $fatalLogError = (Test-Path -LiteralPath $log) -and
+                (Select-String -LiteralPath $log -Pattern '^(SCRIPT )?ERROR: (?!Failed to read the root certificate store\.)' -Quiet)
+            if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $log) -or $fatalLogError) {
+                if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 30 }
+                throw "Build step failed ($($process.ExitCode)). Check $log"
+            }
+        } finally {
+            $env:LOCALAPPDATA = $previousCache
+            $env:APPDATA = $previousData
         }
     }
 
-    dotnet build
+    dotnet build -m:1 -p:UseSharedCompilation=false
     if ($LASTEXITCODE) { throw 'dotnet build failed' }
-    dotnet test
+    dotnet test -m:1 -p:UseSharedCompilation=false
     if ($LASTEXITCODE) { throw 'dotnet test failed' }
     Write-Host 'Importing project and publishing win-x64 Release'
     Invoke-LioraBuildStep $godot '--import --quit' 'import.log' $root
@@ -81,16 +92,7 @@ try {
     if (!(Test-Path -LiteralPath $exe)) { throw "Missing $exe" }
     Write-Host 'Checking the embedded release without the source assets'
     # Keep the single-file runtime smoke separate from any running desktop pet.
-    $previousCache = $env:LOCALAPPDATA
-    $previousData = $env:APPDATA
-    try {
-        $env:LOCALAPPDATA = $temp
-        $env:APPDATA = $temp
-        Invoke-LioraBuildStep $exe '--fixed-fps 60 -- --smoke-m4' 'smoke.log' $temp
-    } finally {
-        $env:LOCALAPPDATA = $previousCache
-        $env:APPDATA = $previousData
-    }
+    Invoke-LioraBuildStep $exe '--fixed-fps 60 -- --smoke-m4' 'smoke.log' $temp
     if (!(Select-String -LiteralPath "$temp\smoke.log" -Pattern 'M4 held=.*landed=True' -Quiet)) { throw "Smoke failed in $temp" }
     if ($motionNames.Count -gt 0 -and !(Select-String -LiteralPath "$temp\smoke.log" -Pattern 'Jog reference: .* tracks,' -Quiet)) { throw "No working reference motion in $temp" }
     Get-Content -LiteralPath "$temp\smoke.log" -Tail 2

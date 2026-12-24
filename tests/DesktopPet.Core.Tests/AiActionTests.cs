@@ -133,23 +133,165 @@ public class AiActionTests
         {
             var body = new DesktopRect(x, y, x + 260, y + 330).Scale(dpi);
             var editor = BubbleLayout.Place(area, body, new Vector2(314, 64) * dpi, 8 * dpi)!.Value;
-            var current = BubbleLayout.Place(area, body, size, 8 * dpi, editor)!.Value;
-            var old = BubbleLayout.Place(area, body, size, 8 * dpi, current, editor)!.Value;
-            foreach (var r in new[] { editor, current, old })
+            var prompt = new Vector2(134, 40) * dpi;
+            var pair = BubbleLayout.Dialogue(area, body, x + 110 * dpi, size, prompt, 8 * dpi, editor, null, .016f, default);
+            var replyRect = pair.Reply!.Value;
+            var promptRect = pair.Prompt!.Value;
+            foreach (var r in new[] { editor, replyRect, promptRect })
             {
                 Assert.False(BubbleLayout.Overlap(body, r));
                 Assert.True(area.Contains(r.Min));
                 Assert.True(area.Contains(r.Max - Vector2.One));
             }
-            Assert.False(BubbleLayout.Overlap(editor, current));
-            Assert.False(BubbleLayout.Overlap(editor, old));
-            Assert.False(BubbleLayout.Overlap(current, old));
-            for (int i = 0; i <= 10; i++)
-            {
-                var p = BubbleLayout.Slide(current, old, body, .1f * i);
-                Assert.False(BubbleLayout.Overlap(body, new(p.X, p.Y, p.X + size.X, p.Y + size.Y)));
-            }
+            Assert.False(BubbleLayout.Overlap(editor, replyRect));
+            Assert.False(BubbleLayout.Overlap(editor, promptRect));
+            Assert.Equal(replyRect.Right, promptRect.Right);
+            Assert.Equal(replyRect.Top, promptRect.Bottom);
+            Assert.Equal(prompt.X, promptRect.X.Length);
         }
         Assert.Null(BubbleLayout.Place(area, area, size, 0));
+    }
+
+    [Fact]
+    public void DialogueTracksHeadAndKeepsReplyAnchoredWhenPromptChanges()
+    {
+        var work = new DesktopRect(0, 0, 1920, 1080);
+        var body = new DesktopRect(600, 600, 940, 960);
+        var size = new Vector2(350, 100);
+        var pair = BubbleLayout.Dialogue(work, body, 730, size, new(60, 40), 8, null, null, .016f, default);
+        Assert.Equal(new DesktopRect(555, 492, 905, 592), pair.Reply);
+        var next = BubbleLayout.Dialogue(work, body, 730, size, new(250, 40), 8, null, pair.Reply, .016f, pair.State);
+        Assert.Equal(pair.Reply, next.Reply);
+        Assert.Equal(pair.Prompt!.Value.Right, next.Prompt!.Value.Right);
+        var solo = BubbleLayout.Dialogue(work, body, 730, size, Vector2.Zero, 8, null, next.Reply, .016f, next.State);
+        Assert.Null(solo.Prompt);
+        Assert.Equal(next.Reply, solo.Reply);
+    }
+
+    [Fact]
+    public void DialoguePrioritizesReplyIfOnlyOneSlotFits()
+    {
+        var work = new DesktopRect(0, 0, 360, 360);
+        var body = new DesktopRect(60, 110, 300, 360);
+        var pair = BubbleLayout.Dialogue(work, body, 180, new(350, 100), new(80, 40), 8, null, null, .016f, default);
+        Assert.Null(pair.Prompt);
+        Assert.Equal(new DesktopRect(5, 2, 355, 102), pair.Reply);
+    }
+
+    [Fact]
+    public void ReviewKeepsTwentyIndividualMessagesWithoutChangingModelContext()
+    {
+        var history = new ChatHistory();
+        var now = DateTimeOffset.UtcNow;
+        for (int i = 0; i < 25; i++)
+            history.Add(i % 2 == 0 ? HistoryRole.User : HistoryRole.Liora, i.ToString(), now.AddSeconds(i));
+        history.Add(HistoryRole.Liora, "  ", now);
+        Assert.Equal(20, history.Entries.Count);
+        Assert.Equal(new HistoryMessage(6, HistoryRole.Liora, "5", now.AddSeconds(5)), history.Entries.First());
+        Assert.Equal(new HistoryMessage(25, HistoryRole.User, "24", now.AddSeconds(24)), history.Entries.Last());
+        history.Clear();
+        Assert.Empty(history.Entries);
+        history.Add(HistoryRole.User, "again", now);
+        Assert.Equal(26, history.LatestId);
+    }
+
+    [Fact]
+    public void HistoryFollowsBottomButPreservesOlderRowsAcrossEviction()
+    {
+        var scroll = new HistoryScroll();
+        scroll.Layout(800, 300, 0, true);
+        Assert.Equal(500, scroll.Offset);
+        scroll.Layout(860, 300, 0, true);
+        Assert.Equal(560, scroll.Offset);
+        Assert.False(scroll.Unread);
+        scroll.ScrollBy(-180);
+        scroll.Layout(900, 300, 0, true);
+        Assert.Equal(380, scroll.Offset);
+        Assert.True(scroll.Unread);
+        scroll.Layout(880, 300, 80, true);
+        Assert.Equal(300, scroll.Offset);
+        scroll.ScrollBy(-1000);
+        Assert.Equal(0, scroll.Offset);
+        Assert.True(scroll.Unread);
+        scroll.ToLatest();
+        Assert.Equal(580, scroll.Offset);
+        Assert.False(scroll.Unread);
+        scroll.ScrollBy(-50);
+        scroll.Layout(960, 300, 0, true);
+        scroll.ScrollBy(200);
+        Assert.Equal(660, scroll.Offset);
+        Assert.False(scroll.Unread);
+    }
+
+    [Theory]
+    [InlineData(1f)]
+    [InlineData(1.5f)]
+    [InlineData(2f)]
+    public void HistoryUsesSpaceAboveHeadAndAvoidsInput(float dpi)
+    {
+        var screen = new DesktopRect(-1920, -1080, 0, 0).Scale(dpi);
+        var body = new DesktopRect(-1090, -650, -830, -320).Scale(dpi);
+        var editor = BubbleLayout.Place(screen, body, new Vector2(314, 64) * dpi, 8 * dpi);
+        var reply = new Vector2(350, 100) * dpi;
+        float height = BubbleLayout.HistoryRoom(screen, body, reply, editor, 8 * dpi, dpi);
+        Assert.InRange(height, 240, 260);
+        var pair = BubbleLayout.Dialogue(screen, body, -960 * dpi, reply, new Vector2(314, height) * dpi,
+            8 * dpi, editor, null, .016f, default);
+        Assert.Equal(pair.Reply!.Value.Top, pair.Prompt!.Value.Bottom);
+        Assert.True(pair.Prompt.Value.Top >= screen.Top);
+        Assert.True(pair.Reply.Value.Bottom <= editor!.Value.Top);
+    }
+
+    [Fact]
+    public void OverlayHoldsItsSideWhilePetBobsAtTheTopScreenEdge()
+    {
+        var screen = new DesktopRect(0, 0, 1920, 1080);
+        var size = new Vector2(314, 70);
+        DesktopRect Body(float top) => new(830, top, 1090, top + 330);
+        var position = BubbleLayout.Place(screen, Body(69), size, 8)!.Value;
+        var state = default(BubblePlacementState);
+
+        foreach (float top in new[] { 70, 69, 70, 69, 70, 69, 70, 69 })
+        {
+            var proposed = BubbleLayout.Place(screen, Body(top), size, 8);
+            var stable = BubbleLayout.Stabilize(screen, Body(top), size, proposed, position, null, .05f, state);
+            position = stable.Position!.Value;
+            state = stable.State;
+            Assert.True(position.Left < 830 || position.Left >= 1090);
+        }
+
+        DesktopRect? accepted = null;
+        for (int i = 0; i < 5; i++)
+        {
+            var proposed = BubbleLayout.Place(screen, Body(100), size, 8);
+            var stable = BubbleLayout.Stabilize(screen, Body(100), size, proposed, position, null, .05f, state);
+            position = stable.Position!.Value;
+            state = stable.State;
+            accepted = stable.Position;
+        }
+        Assert.NotNull(accepted);
+        Assert.True(accepted.Value.Bottom <= Body(100).Top);
+    }
+
+    [Fact]
+    public void OverlayDoesNotSwitchSidesWhenTopEdgeCandidatesAlternate()
+    {
+        var screen = new DesktopRect(0, 0, 1920, 1080);
+        var size = new Vector2(314, 70);
+        var body = new DesktopRect(803, 2, 1117, 332);
+        var current = new DesktopRect(481, 2, 795, 72);
+        var state = default(BubblePlacementState);
+
+        foreach (var proposed in new DesktopRect?[]
+        {
+            new(1125, 2, 1439, 72), new(481, 2, 795, 72),
+            new(1125, 2, 1439, 72), new(481, 2, 795, 72),
+            new(1125, 2, 1439, 72), new(481, 2, 795, 72)
+        })
+        {
+            var stable = BubbleLayout.Stabilize(screen, body, size, proposed, current, null, .05f, state);
+            Assert.Equal(current, stable.Position);
+            state = stable.State;
+        }
     }
 }

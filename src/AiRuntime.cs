@@ -76,7 +76,8 @@ public partial class Main
             var shift = GodotScreenOffset(snapshot.VirtualScreen.Min);
             DesktopRect ToGodot(DesktopRect a) => new(a.Left - shift.X, a.Top - shift.Y, a.Right - shift.X, a.Bottom - shift.Y);
             ai.Place(dt, ToGodot(work), ToGodot(new DesktopRect(windowOrigin.X + l - padding, windowOrigin.Y + t - padding,
-                windowOrigin.X + r + padding, windowOrigin.Y + b + padding)));
+                windowOrigin.X + r + padding, windowOrigin.Y + b + padding)),
+                windowOrigin.X + camera.UnprojectPosition(animation.Head).X - shift.X);
         }
         catch (Exception e) { DisableCompanion(e); }
     }

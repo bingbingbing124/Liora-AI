@@ -43,7 +43,7 @@ public sealed record Perception(DateTime Time, string Body, string Process, nint
             前台标题 = permitted.Windows.FirstOrDefault(w => w.Handle == permitted.Active)?.Title ?? "无可提供的标题",
             其他可见窗口 = permitted.Windows.Where(w => w.Handle != permitted.Active).Select(w => new { w.Title, w.Process }).ToArray()
         };
-        return s.Personas[s.Selected].Prompt + "\n" +
+        return s.Personas[s.Selected].ForApi() + "\n" +
             (s.Short ? $"只回复一句不超过 {s.Limit} 字的自然口语，严禁分点、列表或长篇大论。动作标签不计字数。\n" : "") +
             "只输出可说的正文，禁止输出推理过程。可在正文后追加隐藏动作，按执行顺序排列，先抵达再坐下。可用动作如下\n" +
             protocol + "\n最多四步，不给坐标。lower_right 和 lower_left 是当前屏幕的安全角落，come_near 是在指针附近安全落脚。只选上面实际列出的动作。\n" +

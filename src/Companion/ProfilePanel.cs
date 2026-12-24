@@ -20,6 +20,7 @@ internal sealed partial class SettingsPanel
     Button generate = null!;
     public bool Compiling { set => generate.Disabled = value; }
     public bool Matches(AiSettings from) => window.Visible && prompt.Text.Trim() == from.Personas[from.Selected].Prompt &&
+        Persona.CleanNickname(nickname.Text) == from.Personas[from.Selected].Nickname &&
         ApiEndpoints.Parse(url.Text) == from.Api && model.Text.Trim() == from.Model && key.Text.Trim() == from.Key;
 
     void BuildProfile(VBoxContainer behavior, VBoxContainer journal, Action<AiSettings> compile)
@@ -30,6 +31,7 @@ internal sealed partial class SettingsPanel
             if (prompt.Text.Trim().Length == 0 || personas.Where((p, i) => i != selected).Any(p => p.Prompt == "" || p.Name == "") ||
                 name.Text.Trim() == "") { Notice("请先补全人设名称和提示词。"); return; }
             var draft = Draft();
+            if (!ValidNicknames(draft)) return;
             if (draft.Api == null || draft.Key == "" || draft.Model == "")
             {
                 Notice("生成需要地址、密钥和模型。原权重已保留，可离线调节。");
@@ -39,7 +41,7 @@ internal sealed partial class SettingsPanel
         }, true);
         behavior.AddChild(Row(generate, Grow(new Control()), Button("恢复默认", () =>
             SaveRecipe(profile.Recipe with { Weights = new(), Summary = "", PersonaHash = BehaviorRecipe.Hash(prompt.Text) }))));
-        behavior.AddChild(Hint("生成仅发送当前人设一次。滑块和开关立即保存，关闭窗口也会保留。1.00 为原频率。"));
+        behavior.AddChild(Hint("生成仅发送当前人设与昵称一次。滑块和开关立即保存，关闭窗口也会保留。1.00 为原频率。"));
         behavior.AddChild(summary);
         behavior.AddChild(changed);
         prompt.TextChanged += CheckPersona;

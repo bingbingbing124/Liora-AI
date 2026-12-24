@@ -44,7 +44,7 @@ internal sealed partial class CompanionSession
             return false;
         }
         Manual();
-        chat.Clear();
+        chat.Clear(forgetHistory: false);
         if (desk == null)
         {
             desk = Native(owner, "Liora  ·  分享与牵挂", new(610, 620), style);

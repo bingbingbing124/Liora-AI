@@ -179,6 +179,29 @@ memory*.jsonl
 聊天记录/
 记忆/
 
+# Standalone experiments and diagnostic captures in the project root.
+/pelican.html
+/sdk8.json
+/source*.txt
+/ai-test-*.png
+/share-*.png
+/gallery-*.png
+
+# Local companion data if a profile or test output is copied outside .godot/.
+ai-probe-*.json
+behavior_weights.json
+pet_emotion.json
+journal.json
+journal.current
+journal.next
+journal.marker
+journal.lock
+keepsakes.json
+keepsakes.current
+keepsakes.next
+keepsakes.marker
+keepsakes.lock
+
 # This Win32 implementation and its Godot UID are build inputs.
 !/src/Platform/Windows/WindowsSecrets.cs
 !/src/Platform/Windows/WindowsSecrets.cs.uid

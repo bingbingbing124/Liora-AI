@@ -1,13 +1,31 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Encodings.Web;
 
 namespace DesktopPet.Core.Ai;
 
-public sealed record Persona(string Name, string Prompt);
+public sealed record Persona(string Name, string Prompt, string Nickname = Persona.DefaultNickname)
+{
+    public const string DefaultNickname = "Liora";
+    public const int NicknameLimit = 16;
+
+    public static string CleanNickname(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return DefaultNickname;
+        string text = string.Concat(value.Trim().ReplaceLineEndings(" ").EnumerateRunes()
+            .Where(r => !Rune.IsControl(r))).Trim();
+        return text.Length == 0 ? DefaultNickname : text;
+    }
+
+    public bool NicknameTooLong() => Nickname.EnumerateRunes().Skip(NicknameLimit).Any();
+
+    public string ForApi() =>
+        $"{Prompt}\n你的桌宠昵称是「{CleanNickname(Nickname)}」。用户这样称呼你时，请以这个昵称回应。";
+}
 public sealed record AiSettings
 {
     public const string DeepSeek = "https://api.deepseek.com";
@@ -50,7 +68,7 @@ public sealed record AiSettings
     public AiSettings Normalize()
     {
         var people = Personas?.Where(p => p != null && !string.IsNullOrWhiteSpace(p.Name) &&
-            !string.IsNullOrWhiteSpace(p.Prompt)).ToArray();
+            !string.IsNullOrWhiteSpace(p.Prompt)).Select(p => p with { Nickname = Persona.CleanNickname(p.Nickname) }).ToArray();
         if (people == null || people.Length == 0) people = Defaults();
         return this with
         {

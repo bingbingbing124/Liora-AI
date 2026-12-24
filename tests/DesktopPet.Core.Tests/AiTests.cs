@@ -123,6 +123,76 @@ public class AiTests
         finally { File.Delete(path); }
     }
     [Fact]
+    public void NicknameMigratesAndPersistsPerPersona()
+    {
+        string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".json");
+        try
+        {
+            File.WriteAllText(path, """{"personas":[{"name":"旧预设","prompt":"安静陪伴"}]}""");
+            var store = new AiConfigFile(path, x => x, x => x);
+            var legacy = store.Load();
+            Assert.Equal("Liora", legacy.Personas[0].Nickname);
+            store.Save(legacy with { Selected = 1, Personas = [legacy.Personas[0], new("新预设", "爱讲故事", "  小霜  ")] });
+            var copy = store.Load();
+            Assert.Equal("Liora", copy.Personas[0].Nickname);
+            Assert.Equal("小霜", copy.Personas[copy.Selected].Nickname);
+            Assert.Equal("爱讲故事", copy.Personas[1].Prompt);
+            Assert.Equal("Liora", Persona.CleanNickname("   "));
+            Assert.Equal("小 霜", Persona.CleanNickname("小\n霜"));
+            Assert.True(new Persona("预设", "提示", new string('龙', 17)).NicknameTooLong());
+            Assert.False(new Persona("预设", "提示", new string('龙', 15) + "🐉").NicknameTooLong());
+            Assert.DoesNotContain("你的桌宠昵称", File.ReadAllText(path));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task OnlySelectedNicknameTravelsWithPersonaAndNeverWithOfferingsOrJournal()
+    {
+        var stub = new Stub((200, Final), (200, Final), (200, Final), (200, Final), (200, Final));
+        using var api = new OpenAiClient(stub);
+        var s = Settings with { Selected = 1, Personas = [new("旧", "旧提示", "旧昵称"), new("私人预设名", "爱讲故事", "小霜")] };
+        await api.Complete(s, Seen, [], "你好", null, _ => { }, default);
+        await api.Complete(SharingPolicy.ForTurn(s, true), Seen, [], "观察", null, _ => { }, default);
+        await api.CompilePersona(s, default);
+        await api.Complete(s with { OfferingOnly = true }, Seen, [], "分享", null, _ => { }, default);
+        await api.Polish(s, "摘要", default);
+        Assert.Equal(5, stub.Requests.Count);
+        for (int i = 0; i < stub.Requests.Count; i++)
+        {
+            using var json = JsonDocument.Parse(stub.Requests[i]);
+            var messages = json.RootElement.GetProperty("messages");
+            var contents = messages.EnumerateArray().Select(m => m.GetProperty("content").GetString()!).ToArray();
+            var all = string.Join(" ", contents);
+            Assert.DoesNotContain("私人预设名", all);
+            Assert.DoesNotContain("旧昵称", all);
+            Assert.DoesNotContain("旧提示", all);
+            if (i < 3)
+            {
+                string persona = contents[i == 2 ? 1 : 0];
+                Assert.Contains("爱讲故事", persona);
+                Assert.Contains("小霜", persona);
+            }
+            else
+            {
+                Assert.DoesNotContain("小霜", all);
+                Assert.DoesNotContain("爱讲故事", all);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SensitiveNicknameIsBlockedBeforeTransport()
+    {
+        var stub = new Stub();
+        using var api = new OpenAiClient(stub);
+        var s = Settings with { Personas = [new("预设", "安静陪伴", Settings.Key)] };
+        await Assert.ThrowsAsync<PrivateContentException>(() => api.Complete(s, Seen, [], "你好", null, _ => { }, default));
+        await Assert.ThrowsAsync<PrivateContentException>(() => api.CompilePersona(s, default));
+        Assert.Empty(stub.Requests);
+    }
+
+    [Fact]
     public void WindowsJpegFromSyntheticPixelsOnly()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -223,7 +293,7 @@ public class AiTests
         var messages = root.GetProperty("messages");
         Assert.Equal(2, messages.GetArrayLength());
         Assert.Equal(BehaviorRecipe.Instruction, messages[0].GetProperty("content").GetString());
-        Assert.Equal(Settings.Personas[0].Prompt, messages[1].GetProperty("content").GetString());
+        Assert.Equal(Settings.Personas[0].ForApi(), messages[1].GetProperty("content").GetString());
         await Assert.ThrowsAsync<HttpRequestException>(() => api.CompilePersona(Settings, default));
         Assert.Equal(2, stub.Requests.Count);
     }
