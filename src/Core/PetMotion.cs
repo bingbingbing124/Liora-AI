@@ -115,13 +115,16 @@ public sealed partial class PetMotion
         {
             var v = (cursor - lastPoint) / dt;
             // Pivot acceleration drives a damped, forced pendulum; clockwise in screen space.
-            float acceleration = Math.Clamp((v.X - lastVelocity.X) / dt, -18000, 18000);
-            float length = MathF.Max(60, half.Y * .55f - grab.Y);
             float step = MathF.Min(dt, .05f);
-            float swing = Swing;
-            float damping = 5.5f * (.8f + .2f * GrabResistance);
-            angularSpeed += step * ((acceleration * MathF.Cos(swing) - settings.Gravity * MathF.Sin(swing)) / length - damping * angularSpeed);
-            Angle = HangAngle + Math.Clamp(swing + step * angularSpeed, -.62f, .62f);
+            if (!InverseGrip)
+            {
+                float acceleration = Math.Clamp((v.X - lastVelocity.X) / dt, -18000, 18000);
+                float length = MathF.Max(60, half.Y * .55f - grab.Y);
+                float swing = Swing;
+                float damping = 5.5f * (.8f + .2f * GrabResistance);
+                angularSpeed += step * ((acceleration * MathF.Cos(swing) - settings.Gravity * MathF.Sin(swing)) / length - damping * angularSpeed);
+                Angle = HangAngle + Math.Clamp(swing + step * angularSpeed, -.62f, .62f);
+            }
             lastPoint = cursor; lastVelocity = v; lastTime = now;
             if (!Grounded && MathF.Abs(v.X) > 1.2f * StandHeight && Math.Sign(v.X) != shakeSign)
             {
@@ -147,8 +150,17 @@ public sealed partial class PetMotion
         Drag(cursor, now);
         if (LimbHeld && Grounded) { CancelGrab(); return; }
         Velocity = history.Release(now, cursor, settings.MaxThrowSpeed);
+        bool invertedRelease = HangingInverted;
+        float rollSpeed = suspension.Speed;
+        if (invertedRelease && Velocity != Vector2.Zero)
+        {
+            var radius = Center - GripTarget;
+            var carried = Velocity + new Vector2(-radius.Y, radius.X) * (.35f * rollSpeed);
+            Velocity = carried / MathF.Max(1, carried.Length() / settings.MaxThrowSpeed);
+        }
         dizzyPending = shakeSegments >= 3;
         ClearGrip();
+        if (invertedRelease) ReleaseInverted(rollSpeed);
         Tumbling = Velocity.Length() > 1450;
         Dragging = false;
         tryClimb = true;
@@ -177,7 +189,7 @@ public sealed partial class PetMotion
             springSpeed += (-settings.Stiffness * LandingCompression - settings.Damping * springSpeed) * dt;
             LandingCompression = Math.Clamp(LandingCompression + springSpeed * dt, -.10f, .22f);
             // Flight banks through the spine rather than spinning the whole viewport rig.
-            Angle *= MathF.Exp(-12 * dt);
+            RecoverRoll(dt);
             var v = Velocity;
             if (Grounded)
             {

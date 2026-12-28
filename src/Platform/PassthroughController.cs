@@ -16,6 +16,10 @@ public sealed class PassthroughController
     // On Windows the region clips drawing too, including a raised near knee.
     readonly List<Point>[] contacts = [[], [], [], [], [], [], [], [], [], [], [], []];
     VisibleRegion? visible;
+    internal DeskFurniture? Desk { get; set; }
+    internal bool DeskMoving { get; set; }
+    readonly List<Point> part = [];
+    readonly List<Point[]> pieces = [];
     public bool Contains(Point p) => visible?.Contains(p) ?? Geometry2D.IsPointInPolygon(new(p.X, p.Y), Polygon);
     readonly List<Point> projected = [];
     readonly Skeleton3D skeleton;
@@ -53,7 +57,7 @@ public sealed class PassthroughController
         int climbFacing = 0, bool gripping = false)
     {
         budget += delta;
-        if (budget + 1e-7 < 1.0 / 30 && masks.Length == 0 && visible == null) return;
+        if (budget + 1e-7 < 1.0 / 30 && masks.Length == 0 && (Desk != null ? !DeskMoving : visible == null)) return;
         budget = Math.Max(0, budget - 1.0 / 30) % (1.0 / 30);
         projected.Clear();
         foreach (var contact in contacts) contact.Clear();
@@ -62,9 +66,14 @@ public sealed class PassthroughController
         var dx = camera.UnprojectPosition(Vector3.Right) - origin;
         var dy = camera.UnprojectPosition(Vector3.Up) - origin;
         var dz = camera.UnprojectPosition(Vector3.Back) - origin;
-        projectionCenter = origin;
+        projectionCenter = Desk == null ? origin : camera.GetViewport().GetVisibleRect().Size * .5f;
+        // During desk use the angled view separates the tail, boots and chair legs.
+        // One region per joint and furniture component leaves the empty space open.
+        pieces.Clear();
+        bool office = Desk != null && masks.Length == 0;
         foreach (var (id, samples, side) in groups)
         {
+            int start = projected.Count;
             var pose = skeleton.GlobalTransform * skeleton.GetBoneGlobalPose(id);
             foreach (var local in samples)
             {
@@ -75,6 +84,35 @@ public sealed class PassthroughController
                 if (climbFacing != 0 ? (side % 2 == 0 ? 1 : -1) == climbFacing : side >= 2 || !gripping) continue;
                 contacts[side].Add(new(screen.X, screen.Y));
             }
+            if (office)
+            {
+                part.Clear();
+                for (int i = start; i < projected.Count; i++) part.Add(projected[i]);
+                if (part.Count > 0) pieces.Add(SkinHull.Outline(part, margin));
+            }
+        }
+        if (office)
+        {
+            foreach (var (node, center, size) in Desk!.Bounds)
+            {
+                if (!node.IsVisibleInTree()) continue;
+                var transform = node.GlobalTransform;
+                part.Clear();
+                for (int i = 0; i < 8; i++)
+                {
+                    var corner = new Vector3((i & 1) - .5f, ((i >> 1) & 1) - .5f, ((i >> 2) & 1) - .5f);
+                    var p = transform * (center + size * corner);
+                    var screen = origin + dx * p.X + dy * p.Y + dz * p.Z;
+                    part.Add(new(screen.X, screen.Y));
+                }
+                pieces.Add(SkinHull.Outline(part, margin * .36f));
+            }
+            // Bubble placement reads Polygon. Hit testing uses the disjoint pieces below.
+            Polygon = Array.ConvertAll(SkinHull.Outline(projected, margin), p => new Vector2(p.X, p.Y));
+            visible = new(pieces.ToArray());
+            pickShape.Disabled = true;
+            native?.Clip(visible);
+            return;
         }
         // Win32 clips rendering as well as input. Cover the intervening frame during a fast roll.
         var hull = SkinHull.Outline(projected, margin + angularSweep);

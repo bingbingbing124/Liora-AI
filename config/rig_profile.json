@@ -1,6 +1,7 @@
 {
   "asset": "assets/character/Liora_R12_Pet.glb",
   "yawDegrees": 0,
+  "mouthOffset": [0, -0.002, 0.104],
   "bones": {
     "root": "Root",
     "hips": "Hips",

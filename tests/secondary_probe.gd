@@ -98,6 +98,8 @@ func start():
     # Independently skin the lower front panel using imported Godot weights,
     # not the runtime GLB reader or its solver output particles.
     for obj in scene.find_children("*", "MeshInstance3D", true, false):
+        # Rigid props and desk parts share the scene but have no skin bindings.
+        if obj.skin == null: continue
         var binds = []
         for i in obj.skin.get_bind_count():
             binds.append(rig.find_bone(obj.skin.get_bind_name(i)))
@@ -119,6 +121,10 @@ func start():
                 if front > .5:
                     var panel = ids.skirtFrontL[0] if vertices[i].x >= 0 else ids.skirtFrontR[0]
                     cloth.append([vertices[i],refs,panel])
+    if cloth.is_empty():
+        push_error("No skinned front skirt vertices found")
+        quit(1)
+        return
     rig.get_node("PetPoseModifier").modification_processed.connect(sample)
 
 func pos(id):

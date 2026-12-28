@@ -62,6 +62,7 @@ internal sealed partial class LimbIkController
                 }
             }
         }
+        MapDigits(profile, samples);
         tail = profile.Chains.GetValueOrDefault("tail", []).Select(rig.FindBone).ToArray();
         var axis = profile.TipAxis is [var x, var y, var z] ? new Vector3(x, y, z).Normalized() : Vector3.Up;
         tailEnd = axis * (profile.TipLengths?.GetValueOrDefault("tail") ?? 0);
@@ -93,8 +94,10 @@ internal sealed partial class LimbIkController
             float sign = body.Grip.Left ? 1 : -1;
             if (body.Grip.Part == GrabPart.Tail)
             {
-                float look = MathF.CopySign(1, body.GripTarget.X - center.X);
-                pose.Shift(Math.Clamp(pull.X * .22f, -.051f, .051f), -.012f, -.027f);
+                float local = MathF.Tanh((body.GripTarget.X - center.X) / (.18f * size));
+                float look = float.Lerp(local, body.TailLook, body.Inversion);
+                lean *= 1 - body.Inversion;
+                pose.Shift(Math.Clamp(pull.X * .22f, -.051f, .051f) * (1 - body.Inversion), -.012f, -.027f);
                 pose.Add("hips", -.07f, -.16f * look, -lean * .48f);
                 pose.Add("chest", -.05f, .32f * look, lean * .23f);
                 pose.Add("neck", .10f, .37f * look);
@@ -110,19 +113,24 @@ internal sealed partial class LimbIkController
             }
             else
             {
-                pose.Add("spine", .17f, 0, -sign * .11f - body.Swing * .32f);
-                pose.Add("chest", .13f * body.Inversion, 0, body.Swing * .13f);
-                pose.Add("neck", .21f * body.Inversion, 0, body.Swing * .29f);
+                pose.Add("spine", .17f, 0, -sign * .11f);
+                pose.Add("chest", .13f * body.Inversion);
+                pose.Add("neck", .21f * body.Inversion);
             }
         }
         if (body.Peeking) LeanPeek(body);
         if (body.Engaged) BalanceOnCursor(body);
         if (seated > 0) SitOnEdge(seated, body);
         if (body.Curl > 0) CurlUp(body);
-        if (body.Inversion > 0)
+        // Both sides need the current loaded thigh before posing the free knee.
+        if (body.Inversion > 0 && body.Grip.Leg)
         {
             foreach (var leg in limbs)
-                if (leg.Part == body.Grip.Part) BalanceOnAnkle(leg, body);
+                if (leg.Part == body.Grip.Part)
+                {
+                    BalanceOnAnkle(leg, body);
+                    HangLeg(leg, body, true);
+                }
         }
         // Collect both rays before lowering the hips. Otherwise solving the
         // first leg could move the origin of the second ray onto another step.
@@ -154,7 +162,10 @@ internal sealed partial class LimbIkController
         }
         foreach (var limb in limbs)
         {
-            if (body.Grip.Part == limb.Part && body.LimbHeld) Pull(limb, body);
+            if (body.Grip.Part == limb.Part && body.LimbHeld)
+            {
+                if (!limb.Leg || body.Inversion <= 0) Pull(limb, body);
+            }
             else if (body.LimbHeld && !body.Grounded)
             {
                 if (limb.Leg && body.Grip.Part == GrabPart.Tail) KickUp(limb, body);
@@ -175,11 +186,6 @@ internal sealed partial class LimbIkController
     }
     void Pull(Limb l, PetMotion body)
     {
-        if (l.Leg && body.Inversion > 0)
-        {
-            HangLeg(l, body, true);
-            return;
-        }
         var root = World(l.A);
         var goal = Goal(body.GripTarget, root.Z);
         float reach = Reach(l);

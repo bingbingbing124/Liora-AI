@@ -38,16 +38,18 @@ internal sealed partial class LimbIkController
         Vector3 thigh, shin;
         if (!loaded)
         {
-            // Knees together: the free thigh runs parallel to the held one and
-            // the knee folds deeply (~145°), tucking the heel back toward the
-            // seat. Hanging straight down, or bending toward the chest, it swept
-            // through the curled-up torso, the guarding hands and the head.
+            // Rest with knees together. Under acceleration allow the free leg
+            // to trail outward and unfold without swinging through the torso.
             // Set the shafts directly: an IK pole is degenerate here because
             // the held thigh points almost at the viewer.
             var held = limbs.Find(x => x.Leg && x.Part == body.Grip.Part);
             var along = (Bone(held.B) - Bone(held.A)).Normalized();
+            float trail = body.LegLag * l.Sign;
+            float open = .24f * body.Struggle + .58f * trail;
+            along = (along + hips.X * (l.Sign * Math.Clamp(open, -.07f, .48f))
+                + hips.Z * (.16f * body.Struggle)).Normalized();
             var back = hips.X.Cross(along).Normalized();
-            float fold = Mathf.DegToRad(35 + 4 * body.Swing);
+            float fold = Mathf.DegToRad(35 + 23 * body.Struggle + 29 * trail);
             thigh = along * Length(l.B);
             shin = (-along * MathF.Cos(fold) + back * MathF.Sin(fold)) * Length(l.End);
         }
@@ -75,7 +77,7 @@ internal sealed partial class LimbIkController
         Shaft(l.B, l.End, shin);
         var foot = rig.GetBoneGlobalRest(l.End);
         var flat = hips * new Basis(Vector3.Up, Mathf.Atan2(forward.X, forward.Z)).Transposed();
-        var toe = loaded ? .14f : .51f;
+        var toe = loaded ? .14f : .51f + body.LegLag * .38f;
         var lower = Frame(shin, hips.X) * Frame(foot.Origin - rig.GetBoneGlobalRest(l.B).Origin, Vector3.Up.Cross(forward)).Transposed();
         pose.Orient(l.End, new Basis(hips.X, toe) * (loaded ? flat : lower) * foot.Basis, loaded ? 1 : w);
     }

@@ -28,7 +28,7 @@ public partial class Main
                 if (!OS.HasFeature("editor") && Godot.FileAccess.FileExists("res://tests/gesture_fixture/Courtesy.bvh"))
                     throw new InvalidOperationException("Source motion in package");
                 body.Recall();
-                foreach (var item in ActionCatalog.All)
+                foreach (var item in ActionCatalog.Clips)
                     GD.Print($"ACTION CLIP {item.Id} v{item.Version} length={animation.ClipLength(item):F3}");
                 break;
             case 5: Play(ActionCatalog.Wave); waveRun = director.Owner; break;

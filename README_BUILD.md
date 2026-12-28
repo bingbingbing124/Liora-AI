@@ -28,7 +28,7 @@ exit /b %errorlevel%
 
 ## 一键导出
 
-在隔离的工程副本根目录运行。脚本会覆盖同名 EXE、校验文件和通用第三方声明。以下示例使用独立测试名，避免覆盖归档版本。
+在隔离的工程副本根目录运行。脚本会覆盖同名 EXE、校验文件和通用第三方声明。以下示例使用独立测试名，避免覆盖归档版本。正式构建 v0.3.3 时使用 `-Name Liora-AI-v0.3.3`。Godot 重新导出场景可能改变整个 EXE 的摘要，请用发布页的校验文件验证原版下载。
 
 ```powershell
 .\scripts\export_windows.ps1 -Name Liora-fixed
@@ -38,7 +38,7 @@ exit /b %errorlevel%
 - 首次缺少模板时从 Godot 官方发布下载匹配的 4.7.2 .NET 模板包（约 1.2 GB）到 `tools\`，校验 SHA-256 并提取 x64 Release。NuGet 依赖和运行库未缓存时也需联网。
 - 脚本执行 `dotnet build`、`dotnet test`、Godot 无界面导入与 Release 导出。在独立目录启动 EXE 验证骨骼、慢跑、双手接触及睡醒流程。构建日志位于 `.godot\export-<编号>\`。将隔离用户目录放在工程外或 `.godot\` 内，避免编辑器设置随资源进入包内。
 - 成功后输出 `dist\<名称>.exe`、同名 `.exe.sha256` 和 `THIRD_PARTY_NOTICES.txt`。默认名称为 `Liora`。脚本也接受 `Liora-AI-v主.次.补丁`（三段均为数字）。文件名不会同步修改 `project.godot` 里的版本号。
-- 脚本没有自动制作 ZIP。正式整理时另行放入版本化 EXE、匹配的校验文件和第三方声明，核对包内文件名及摘要，再为 ZIP 生成独立 SHA-256。保留已有包和校验记录。
+- v0.3.3 在 GitHub Releases 单独提供版本化 EXE、匹配的校验文件和第三方声明。保留已有包和校验记录。
 - 若修改 `config\`、角色或参考动作，请重新打包。导出时 `release_data\` 存放供 CPU 蒙皮和动作重定向读取的原始资源副本。发布前请核对自备资产的分发权限。
 
 ## AI 陪伴的独立测试

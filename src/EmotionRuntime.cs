@@ -9,7 +9,7 @@ namespace DesktopPet;
 public partial class Main
 {
     readonly Emotion emotion = new();
-    readonly Attention attention = new();
+    Attention attention = new();
     readonly BehaviorRecipe defaultRecipe = new();
     CompanionProfile? localProfile;
     EmotionStore? emotionStore;
@@ -92,7 +92,7 @@ public partial class Main
         }
     }
 
-    void Express(double now, Point cursor, Vector2 fromHead)
+    void Express(double now, Point cursor, Vector2 fromHead, bool pointerEnabled)
     {
         Point? focus = null;
         if (seenForeground != input.Foreground)
@@ -106,20 +106,30 @@ public partial class Main
                     }
             seenForeground = input.Foreground;
         }
-        bool free = !touch.Pressed && !input.Blocked && !input.Escape && !body.Moving && body.CanResize &&
-            body.Habit == Habit.None && director.Current == null && pendingAction == null;
+        bool settled = !touch.Pressed && !input.Blocked && !input.Escape && !body.Moving && body.CanResize &&
+            body.Habit == Habit.None && pendingAction == null;
+        bool free = settled && director.Current == null;
         if (double.IsFinite(welcomeStart))
         {
             if (free && now - welcomeStart < 1 && !Quiet && ai?.Speaking != true && ai?.UserBusy != true &&
+                ai?.Mood.Active(now) is not (Core.Ai.Atmosphere.Focus or Core.Ai.Atmosphere.SelfPlay or Core.Ai.Atmosphere.StayNear) &&
                 tray!.Autonomous && emotion.Enabled && !animation.Active && !input.Button && now >= manualUntil)
                 director.StartStory(StoryKind.Welcome, now, body, reunion: reunion, night: emotion.Night);
             welcomeStart = double.NegativeInfinity;
         }
         var signal = director.Story?.Cue(emotion.Current) ?? new Behavior.Expression(emotion.Current);
-        if (!free) attention.Clear();
+        bool available = settled && !body.Surprised && animation.FreeLook != LookChannels.None &&
+            (free || director.Sample != null || director.Desk != null || director.Current?.Id == "happy_tail");
+        if (!available)
+        {
+            attention.Clear();
+            if (animation.Expression is { Tracking: true } or { Attention: AttentionKind.Hover } &&
+                (input.Escape || input.Blocked || body.Dragging || !body.Grounded || body.Climbing || body.DeepSleep))
+                animation.ResetLook();
+        }
         else if (signal.Attention == AttentionKind.None)
             signal = attention.Sample(now, new(fromHead.X, fromHead.Y), cursor, body.HalfHeight,
-                focus, emotion.Current, tray!.InteractionEnabled);
+                focus, emotion.Current, pointerEnabled);
         if (free && ai != null && (ai.Running || ai.Inspecting)) signal = ai.Pose(signal);
         animation.Expression = signal with { Speaking = ai?.Speaking == true };
     }

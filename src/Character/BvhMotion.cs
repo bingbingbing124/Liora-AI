@@ -11,6 +11,9 @@ namespace DesktopPet.Character;
 // composed in the declared CHANNELS order (not a fixed Euler convention).
 public sealed record BvhMotion(string[] Names, int[] Parents, Vector3[] Offsets, Quaternion[][] Frames, float FrameTime)
 {
+    public Vector3[] RootPositions { get; init; } = [];
+    public int[] RotationJoints { get; init; } = [];
+
     public static BvhMotion Parse(string text)
     {
         var tokens = Regex.Matches(text, @"[{}]|[^\s{}]+");
@@ -65,6 +68,10 @@ public sealed record BvhMotion(string[] Names, int[] Parents, Vector3[] Offsets,
         if (length < 2 || step <= 0 || length * names.Count > 2000000 || tokens.Count-p != length * channels.Count)
             throw new InvalidDataException("Invalid BVH frame data");
         var frames = new Quaternion[length][];
+        var positions = new Vector3[length];
+        HashSet<int> animated = [];
+        foreach (var channel in channels)
+            if (channel.Rotation) animated.Add(channel.Id);
         for (int k = 0; k < length; k++)
         {
             var frame = frames[k] = new Quaternion[names.Count];
@@ -73,8 +80,12 @@ public sealed record BvhMotion(string[] Names, int[] Parents, Vector3[] Offsets,
             {
                 float value = Number();
                 if (channel.Rotation) frame[channel.Id] *= Quaternion.CreateFromAxisAngle(channel.Axis, value * (MathF.PI / 180));
+                else if (channel.Id == 0) positions[k] += channel.Axis * value;
             }
         }
-        return new(names.ToArray(),parents.ToArray(),offsets.ToArray(),frames,step);
+        return new(names.ToArray(),parents.ToArray(),offsets.ToArray(),frames,step)
+        {
+            RootPositions = positions, RotationJoints = [.. animated]
+        };
     }
 }

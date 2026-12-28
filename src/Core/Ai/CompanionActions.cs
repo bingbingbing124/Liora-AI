@@ -19,9 +19,9 @@ public sealed class CompanionActions
     long owner;
     int step;
     double until, deadline, next, lastTick;
-    string holding = "";
-    bool exiting, replacing;
-    public bool ControlsPeek => holding == "peek_window" && owner == director.Owner;
+    ActionDefinition? holding;
+    bool exiting, replacing, namedWindows;
+    public bool ControlsPeek => holding?.End == Completion.Peek && owner == director.Owner;
     public bool Locked(double now) => queue.Count > 0 || owner != 0 && owner == director.Owner &&
         (director.Current != null || now < until);
 
@@ -37,9 +37,9 @@ public sealed class CompanionActions
         replacing = owner != 0;
         queue.Clear();
         expires = now + MaxDuration;
+        namedWindows = !seen.Private && seen.Active != 0;
         foreach (var action in actions)
-            if (actions.Length > MaxSteps || !CompanionCommand.Allowed(action.Name) ||
-                action.Name != "fly_to_window" && action.Target.Length != 0)
+            if (actions.Length > MaxSteps || !ActionOffer.Accepts(action, seen.Offered ?? CompanionCommand.Names))
             {
                 director.Reject(action.Name is "push_window" or "tug_cursor" ? action.Name : "unknown",
                     ActionSource.Model, ActionResult.Denied, "动作超限或不允许");
@@ -50,6 +50,13 @@ public sealed class CompanionActions
         deadline = now + 30;
         next = now;
         step = 0;
+    }
+
+    public void CloseDesk()
+    {
+        if (owner == 0 || owner != director.Owner || director.Desk == null) return;
+        queue.Clear();
+        director.Desk.Close();
     }
 
     public void Cancel(PetMotion pet)
@@ -67,26 +74,27 @@ public sealed class CompanionActions
             if (cancel && director.Current != null) director.Finish(owner, ActionResult.Interrupted, "指令取消");
             if (!pet.Dragging && director.Owner == owner)
             {
-                if (holding == "sleep" && pet.Habit is Habit.Nod or Habit.Sleep) pet.Wake();
-                if (holding == "peek_window" && pet.PeekHandle != 0) pet.Choose(Travel.Stand);
-                if (holding == "pounce_cursor" && pet.Pounce == PouncePhase.Tracking) pet.Choose(Travel.Stand);
-                if (holding is "walk" or "light_jog" or "fast_run") pet.Choose(Travel.Stand);
+                if (holding?.End == Completion.Sleep && pet.Habit is Habit.Nod or Habit.Sleep) pet.Wake();
+                if (holding?.End == Completion.Peek && pet.PeekHandle != 0) pet.Choose(Travel.Stand);
+                if (holding?.End == Completion.Pounce && pet.Pounce == PouncePhase.Tracking) pet.Choose(Travel.Stand);
+                if (holding?.End == Completion.Moving) pet.Choose(Travel.Stand);
                 if (cancel)
                 {
-                    if (holding is "fly_to_window" or "fly_to_active_window" or "return_taskbar" or "climb_window" or "pounce_cursor" or "lower_right" or "lower_left" or "come_near")
+                    if (holding?.End is Completion.Window or Completion.Taskbar or Completion.Pounce or Completion.SafePlace)
                         pet.CancelJourney();
-                    if (holding == "swing_cursor" && pet.Game == Intent.Latch) pet.ReleasePlay(true);
-                    if (holding is "tilt_head" or "edge_look_down") pet.EndHabit();
+                    if (holding?.Intent == Intent.Latch && pet.Game == Intent.Latch) pet.ReleasePlay(true);
+                    if (holding?.Intent is Intent.Tilt or Intent.LookDown) pet.EndHabit();
                 }
             }
         }
-        holding = "";
+        holding = null;
         owner = 0;
         until = 0;
     }
 
     public void Tick(double now, PetMotion pet, SafetySample input, bool windows, bool mouse, Vector2 cursor, float head,
-        Func<Intent, bool> perform, Action tail, bool quiet = false)
+        Func<Intent, bool> perform, Action tail, bool quiet = false, bool mischief = false, bool focused = false, bool speaking = false,
+        bool reading = false)
     {
         if (standalone) director.Advance(now, (float)Math.Max(0, now - lastTick), pet);
         lastTick = now;
@@ -96,12 +104,12 @@ public sealed class CompanionActions
             Cancel(pet);
             return;
         }
-        bool lostPermission = !windows && holding is ("fly_to_window" or "fly_to_active_window" or "climb_window" or "peek_window") ||
-            !mouse && holding is ("pounce_cursor" or "swing_cursor" or "come_near");
-        static bool Intrusive(string name) => name is "swing_cursor" or "pounce_cursor" or "light_jog" or "fast_run"
-            or "walk" or "fly_to_window" or "fly_to_active_window" or "climb_window" or "peek_window";
-        if (input.Escape || input.Blocked || pet.Dragging || lostPermission || owner != 0 && director.Owner != owner ||
-            quiet && (Intrusive(holding) || queue.TryPeek(out var upcoming) && Intrusive(upcoming.Command.Name)))
+        var permissions = new ActionPermissions(windows, mouse, mischief);
+        bool Blocked(ActionDefinition? action) => action != null &&
+            (!action.Permitted(permissions, namedWindows) || ActionOffer.Suppressed(action, quiet, reading) ||
+             focused && CompanionMood.BlockedInFocus(action));
+        if (input.Escape || input.Blocked || pet.Dragging || owner != 0 && director.Owner != owner ||
+            Blocked(holding) || queue.TryPeek(out var upcoming) && Blocked(ActionCatalog.Lookup(upcoming.Command.Name)))
         { Cancel(pet); return; }
         if (replacing)
         {
@@ -119,20 +127,20 @@ public sealed class CompanionActions
         {
             if (director.OwnerResult is not { Result: ActionResult.Completed } result || result.Run != owner)
             { Cancel(pet); return; }
-            if (holding == "peek_window" && pet.PeekPhase != PeekStage.Watch ||
-                holding == "sleep" && !pet.DeepSleep)
+            if (holding?.End == Completion.Peek && pet.PeekPhase != PeekStage.Watch ||
+                holding?.End == Completion.Sleep && !pet.DeepSleep)
             { Cancel(pet); return; }
             if (now >= until) Release(pet, false);
         }
         if (director.Current != null || !queue.TryPeek(out var item) || now < next || pet.Busy || input.Button) return;
         string name = item.Command.Name;
-        if (!CompanionCommand.Allowed(name))
+        if (ActionCatalog.Lookup(name) is not { } definition || !definition.Allows(ActionSource.Model))
         {
             Cancel(pet);
             director.Reject(name is "push_window" or "tug_cursor" ? name : "unknown", ActionSource.Model, ActionResult.Denied, "模型无此权限");
             return;
         }
-        if (windows && name is ("fly_to_active_window" or "fly_to_window") &&
+        if (definition.Requires.HasFlag(Requirement.Titles) &&
             (item.Window is not { } goal || !pet.HasWindow(goal.Handle, goal.Pid)))
         {
             Cancel(pet);
@@ -174,35 +182,33 @@ public sealed class CompanionActions
                     pet.Wake();
                     return true;
             }
-            var intent = name switch
-            {
-                "walk" => Intent.Stroll, "light_jog" => Intent.Jog, "fast_run" => Intent.Sprint,
-                "sit" => Intent.Rest, "sleep" => Intent.Nap, "return_taskbar" => Intent.Taskbar,
-                "climb_window" when windows => Intent.Climb, "swing_cursor" when mouse => Intent.Latch,
-                "tilt_head" => Intent.Tilt, "edge_look_down" => Intent.LookDown, _ => Intent.None
-            };
+            var intent = definition.Intent;
             return name == "sleep" && pet.Resting || intent != Intent.None && perform(intent);
         }
 
+        if (definition is Performance pose)
+        {
+            // Wait within the queue budget, before the clip's own timeout starts.
+            if (speaking && pose.Prop?.Lip != null) return;
+            // Preserve seated and dual-pose clips. The animation may settle after the physics mode changes.
+            if (pose.Daily == null && pet.Mode != Travel.Stand && director.Available(pose))
+                pet.Choose(Travel.Stand);
+            if (pose.Fits(pet) && !director.ReadyFor(pose)) return;
+        }
         queue.Dequeue();
-        if (ActionCatalog.Find(name) is { } pose && pet.Mode != Travel.Stand && director.Available(pose))
-            pet.Choose(Travel.Stand);
+        if (!definition.Fits(pet) && !(definition.End == Completion.Sleep && pet.Resting ||
+            definition.End == Completion.Peek && pet.PeekHandle != 0))
+        {
+            Cancel(pet);
+            director.Reject(name, ActionSource.Model, ActionResult.Denied, "当前姿态不适用");
+            return;
+        }
         if (!director.Start(name, ActionSource.Model, now, pet, Dispatch, ++step))
         { Cancel(pet); return; }
         owner = director.Owner;
-        holding = name;
-        double hold = name switch
-        {
-            "sit" or "peek_window" => 22, "sleep" => 30, "walk" or "light_jog" or "fast_run" => 15,
-            "pounce_cursor" => 18, "swing_cursor" => 8, "happy_tail" => 3,
-            "tilt_head" or "edge_look_down" or "wake_up" => 3, _ => 0
-        };
-        until = now + hold;
-        next = now + (name switch
-        {
-            "walk" or "light_jog" or "fast_run" => 2, "sleep" or "peek_window" => hold,
-            "sit" => 1, _ => .05
-        });
+        holding = definition;
+        until = now + definition.Hold;
+        next = now + definition.StepDelay;
         deadline = next + 30;
     }
 }

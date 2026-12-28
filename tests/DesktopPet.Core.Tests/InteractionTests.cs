@@ -10,6 +10,29 @@ public class InteractionTests
 {
     static PetMotion Body() => new(new(), .75f, new(1920, 1040));
     [Fact]
+    public void HundredReleasesOnSamePetSettleWithoutCarryingDragOrThrow()
+    {
+        var pet = Body();
+        for (int i = 0; i < 100; i++)
+        {
+            double now = i * 7;
+            var target = new Vector2(300 + i * 137 % 1300, 300 + i * 79 % 400);
+            pet.Grab(pet.Center, now);
+            Assert.True(pet.Dragging);
+            pet.Drag(target, now + .2);
+            bool drop = i % 2 == 1;
+            pet.Release(drop ? target : target + new Vector2(110, -80), now + (drop ? .4 : .28));
+            Assert.False(pet.Dragging);
+            Assert.Equal(drop, pet.Velocity == Vector2.Zero);
+            for (int tick = 0; tick < 360; tick++) pet.Step(1f / 60);
+            Assert.True(pet.Grounded);
+            Assert.Equal(Vector2.Zero, pet.Velocity);
+            Assert.InRange(pet.Center.X, pet.Lower.X, pet.Upper.X);
+            Assert.Equal(905, pet.Center.Y);
+        }
+    }
+
+    [Fact]
     public void ReleaseUsesOnlyRecent100msAndCapsFling()
     {
         var history = new ThrowHistory();

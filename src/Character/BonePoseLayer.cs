@@ -16,6 +16,10 @@ internal sealed partial class BonePoseLayer
     readonly Basis[] restAxes;
     readonly Basis character;
     readonly int hips;
+    readonly int[] suspendedJoints;
+    readonly Quaternion[] suspendedRotations;
+    Vector3 suspendedHips;
+    bool suspendedPose;
     readonly List<(int Id, Vector3 Axis, float Arc)>[] fingers = [[], []];
     readonly float height;
     int held = -1;
@@ -29,6 +33,13 @@ internal sealed partial class BonePoseLayer
         this.ids = ids;
         this.height = height;
         hips = ids.GetValueOrDefault("hips", -1);
+        var hanging = new List<int>();
+        foreach (var (role, id) in ids)
+            if (role is "hips" or "spine" or "chest" or "neck" or "head" or "clavicleL" or "clavicleR"
+                || role.StartsWith("foot", StringComparison.Ordinal) || role.StartsWith("hand", StringComparison.Ordinal))
+                hanging.Add(id);
+        suspendedJoints = hanging.ToArray();
+        suspendedRotations = new Quaternion[suspendedJoints.Length];
         character = new Basis(Vector3.Up, -yaw);
         restAxes = new Basis[rig.GetBoneCount()];
         foreach (int id in ids.Values)
@@ -133,6 +144,29 @@ internal sealed partial class BonePoseLayer
         else if (body.Grounded || body.Climbing) compensation = default;
         else compensation *= MathF.Exp(-14 * dt);
         if (compensation.LengthSquared() > 1e-10f) TranslateHips(compensation);
+    }
+    // Fade out the held pose in local space before secondary motion. In particular
+    // the free knee must not unfold fully on the very first airborne frame.
+    public void BlendRelease(PetMotion body)
+    {
+        if (hips < 0) return;
+        if (body.HangingInverted)
+        {
+            suspendedPose = true;
+            suspendedHips = rig.GetBonePosePosition(hips);
+            for (int i = 0; i < suspendedJoints.Length; i++)
+                suspendedRotations[i] = rig.GetBonePoseRotation(suspendedJoints[i]);
+            return;
+        }
+        if (!suspendedPose) return;
+        float w = body.ReleasedPoseWeight;
+        if (w <= 0) { suspendedPose = false; return; }
+        rig.SetBonePosePosition(hips, rig.GetBonePosePosition(hips).Lerp(suspendedHips, w));
+        for (int i = 0; i < suspendedJoints.Length; i++)
+        {
+            int id = suspendedJoints[i];
+            SetRotation(id, rig.GetBonePoseRotation(id).Slerp(suspendedRotations[i], w));
+        }
     }
     void SetRotation(int id, Quaternion rotation)
     {

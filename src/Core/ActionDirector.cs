@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using DesktopPet.Behavior;
 using DesktopPet.Core.Events;
 
@@ -7,31 +6,7 @@ namespace DesktopPet.Core;
 
 public enum ActionSource { Tray, Touch, Autonomous, Model, Gallery }
 public enum ActionResult { Completed, Denied, Interrupted, TargetLost, TimedOut, Failed }
-public enum PoseRegion { UpperBody, Torso, Neck }
-public sealed record Performance(string Id, string Label, string Clip, PoseRegion Region, int Cycles, bool ModelAllowed, int Version = 1);
-
-public static class ActionCatalog
-{
-    public static readonly Performance Wave = new("wave", "挥手", "Wave", PoseRegion.UpperBody, 1, true);
-    public static readonly Performance Breathe = new("breathe", "深呼吸 · 三轮", "Breathe", PoseRegion.Torso, 3, true);
-    public static readonly Performance Bow = new("bow", "点头致意", "Bow", PoseRegion.Neck, 1, true);
-    public static readonly IReadOnlyList<Performance> All = Array.AsReadOnly(new[] { Wave, Breathe, Bow });
-    public static Performance? Find(string id)
-    {
-        foreach (var item in All) if (item.Id == id) return item;
-        return null;
-    }
-    public static Performance? Reaction(Gesture gesture) => gesture == Gesture.Poke ? Wave : null;
-    public static string Name(Intent intent) => intent switch
-    {
-        Intent.Stand => "stand", Intent.Stroll => "walk", Intent.Jog => "light_jog", Intent.Sprint => "fast_run",
-        Intent.Rest => "sit", Intent.Taskbar => "return_taskbar", Intent.Nap => "sleep", Intent.Peek => "peek_window",
-        Intent.LookDown => "edge_look_down", Intent.Tilt => "tilt_head", Intent.Climb => "climb_window",
-        Intent.Explore => "visit_window", Intent.Pounce => "pounce_cursor", Intent.Push => "push_window",
-        Intent.Latch => "swing_cursor", Intent.Tug => "tug_cursor", _ => throw new ArgumentOutOfRangeException(nameof(intent))
-    };
-}
-
+public enum PoseRegion { UpperBody, Torso, Neck, Detail }
 public sealed record ActionStarted(long Run, string Id, ActionSource Source, double Deadline, int Step) : CompanionEvent;
 public sealed record ActionEnded(long Run, string Id, ActionSource Source, ActionResult Result, string Reason) : CompanionEvent;
 public readonly record struct PoseSample(Performance Clip, long Run, float Position, float Weight);
@@ -42,18 +17,54 @@ public sealed class ActionDirector
 {
     readonly ICompanionEventBus events;
     readonly Func<Performance, float> length;
+    readonly Func<Performance, bool>? ready;
+    readonly Func<bool>? deskReady;
     long serial;
     double elapsed;
     float period;
+    Travel clipMode;
     nint target;
     uint pid;
     bool engaged, reached;
+    Completion completion;
     public ActionStarted? Current { get; private set; }
     public ActionEnded? Last { get; private set; }
     public ActionEnded? OwnerResult { get; private set; }
     public long Owner { get; private set; }
     public PoseSample? Sample { get; private set; }
     public LifeStory? Story { get; private set; }
+
+    public DeskSession? Desk { get; private set; }
+
+    public bool CanAccompany(PetMotion pet) =>
+        CanSetDesk(pet, DeskTheme.Office) && Available(ActionCatalog.Find("play_phone")!) &&
+        Available(ActionCatalog.Find("loosen")!);
+
+    // A single local session, never a command in the model queue or a renewable tray loop.
+    public bool StartCompanionOffice(double now, PetMotion pet, Random random)
+    {
+        if (!CanAccompany(pet)) return false;
+        return Start("companion_office", ActionSource.Autonomous, now, pet, () =>
+        {
+            Desk = new(DeskTheme.Office, now, random, showcase: false, limited: true);
+            pet.Choose(Travel.Stand);
+            return true;
+        });
+    }
+
+    public bool StartDesk(DeskTheme theme, double now, PetMotion pet, Random random, bool showcase = false)
+    {
+        var id = DeskSession.Id(theme);
+        if (pet.DeskSpace() is string reason) return Reject(id, ActionSource.Tray, ActionResult.Denied, reason);
+        if (theme == DeskTheme.Office ? !CanAccompany(pet) : !CanSetDesk(pet, theme))
+            return Reject(id, ActionSource.Tray, ActionResult.Denied, "尚未停稳或缺少办公道具");
+        return Start(id, ActionSource.Tray, now, pet, () =>
+        {
+            Desk = new(theme, now, random, showcase);
+            pet.Choose(Travel.Stand);
+            return true;
+        });
+    }
 
     public bool StartStory(StoryKind kind, double now, PetMotion pet, nint foreground = 0, bool windows = true,
         Func<bool>? push = null, Reunion reunion = Reunion.Hello, float night = 0)
@@ -66,15 +77,22 @@ public sealed class ActionDirector
             return true;
         });
     }
-    public ActionDirector(ICompanionEventBus events, Func<Performance, float> length)
+    public ActionDirector(ICompanionEventBus events, Func<Performance, float> length,
+        Func<Performance, bool>? ready = null, Func<bool>? deskReady = null)
     {
         this.events = events;
         this.length = length;
+        this.ready = ready;
+        this.deskReady = deskReady;
     }
 
+    public bool ReadyFor(Performance clip) => ready?.Invoke(clip) ?? true;
+    // Even a typing-only office scene parks a cup on the coaster.
+    public bool CanSetDesk(PetMotion pet, DeskTheme theme) => pet.CanResize && pet.DeskSpace() == null &&
+        (deskReady?.Invoke() ?? true) && (theme != DeskTheme.Office || Available(ActionCatalog.Find("drink_milk_tea")!));
     public bool Available(Performance clip) => ValidLength(clip, length(clip));
     static bool ValidLength(Performance clip, float seconds) =>
-        float.IsFinite(seconds) && seconds > 0 && clip.Cycles > 0 && seconds * clip.Cycles <= 20;
+        float.IsFinite(seconds) && seconds > 0 && clip.Cycles > 0 && seconds * clip.Cycles <= clip.Timeout;
 
     public bool Reject(string id, ActionSource source, ActionResult result, string reason)
     {
@@ -88,33 +106,43 @@ public sealed class ActionDirector
     {
         if (!double.IsFinite(now) || pet.Dragging || Current != null)
             return Reject(id, source, ActionResult.Denied, "角色正忙");
-        var clip = ActionCatalog.Find(id);
-        if (source == ActionSource.Model && (!Ai.CompanionCommand.Allowed(id) || clip is { ModelAllowed: false }))
-            return Reject(id, source, ActionResult.Denied, "模型无此权限");
+        var definition = ActionCatalog.Lookup(id);
+        if (definition == null || !definition.Allows(source))
+            return Reject(definition?.Id ?? "unknown", source, ActionResult.Denied, "来源无此权限");
+        var clip = definition as Performance;
         if (clip != null)
         {
-            if (!pet.CanResize || pet.Habit != Habit.None || pet.Mode != Travel.Stand)
-                return Reject(id, source, ActionResult.Denied, "需要空手站稳");
+            if (!clip.Fits(pet) || !ReadyFor(clip))
+                return Reject(id, source, ActionResult.Denied, clip.Pose == StartPose.Seated ? "需要先坐稳" : "需要空手站稳");
+            clipMode = pet.Mode;
             period = length(clip);
             if (!ValidLength(clip, period))
                 return Reject(id, source, ActionResult.Failed, "片段不可用");
+        }
+        else if (source == ActionSource.Model && definition.ShortDesk is { } theme)
+        {
+            if (!CanSetDesk(pet, theme)) return Reject(id, source, ActionResult.Denied, "没有可用的桌面空间或骨骼映射");
+            Desk = new(theme, now, Random.Shared, showcase: false, brief: true);
+            pet.Choose(Travel.Stand);
         }
         else if (dispatch == null || !dispatch())
             return Reject(id, source, ActionResult.Denied, "动作条件不满足");
 
         elapsed = 0;
         engaged = reached = false;
-        target = id switch
+        completion = definition.End;
+        target = completion switch
         {
-            "peek_window" => pet.PeekHandle,
-            "lower_right" or "lower_left" or "come_near" => 0,
-            "fly_to_window" or "fly_to_active_window" or "visit_window" or "climb_window" => pet.Destination,
+            Completion.Peek => pet.PeekHandle,
+            Completion.SafePlace or Completion.Taskbar => 0,
+            Completion.Window => pet.Destination,
             _ => pet.AnchorHandle
         };
         pid = pet.ProcessOf(target);
         Owner = ++serial;
         OwnerResult = null;
-        Current = new(Owner, id, source, now + (clip == null ? 30 : period * clip.Cycles + 2), step);
+        double timeout = Desk != null ? Desk.Duration + 3 : clip == null ? definition.Timeout : period * clip.Cycles + 2;
+        Current = new(Owner, id, source, now + timeout, step);
         Sample = clip == null ? null : new(clip, Owner, 0, 0);
         events.Publish(Current);
         return true;
@@ -127,6 +155,7 @@ public sealed class ActionDirector
         Sample = null;
         Story?.Release(result);
         Story = null;
+        Desk = null;
         OwnerResult = Last = new(run, active.Id, active.Source, result, reason);
         events.Publish(Last);
         return true;
@@ -137,7 +166,7 @@ public sealed class ActionDirector
         if (Current != null) Finish(Current.Run, ActionResult.Interrupted, reason);
     }
 
-    public void Advance(double now, float dt, PetMotion pet)
+    public void Advance(double now, float dt, PetMotion pet, bool nearDesk = false, bool speaking = false)
     {
         if (Current is not { } active) return;
         void End(ActionResult result, string why) => Finish(active.Run, result, why);
@@ -159,10 +188,24 @@ public sealed class ActionDirector
             return;
         }
         if (target != 0 && !pet.HasWindow(target, pid)) { Lost(); return; }
+        if (Desk is { } desk)
+        {
+            if (!pet.Grounded || pet.AnchorHandle != target) { Lost(); return; }
+            int before = desk.Serial;
+            if (desk.Advance(now, pet, nearDesk, speaking) is { } result)
+            {
+                End(result, result == ActionResult.Completed ? "已收工" : pet.DeskSpace() ?? "办公已中断");
+                return;
+            }
+            if (before != desk.Serial) Current = active with { Deadline = Math.Min(desk.Expires, now + desk.Duration + 3) };
+            Sample = desk.Pose(active.Run);
+            return;
+        }
         if (Sample is { } sample)
         {
             if (!pet.Grounded || pet.AnchorHandle != target) { Lost(); return; }
-            if (pet.Mode != Travel.Stand || pet.Habit != Habit.None || pet.Busy || pet.Navigating || pet.Climbing)
+            if (pet.Mode != clipMode ||
+                pet.Habit != Habit.None || pet.Busy || pet.Navigating || pet.Climbing)
             { Interrupt("姿态已切换"); return; }
             double remaining = (double)period * sample.Clip.Cycles - elapsed;
             if (remaining <= 0) { Done(); return; }
@@ -170,34 +213,34 @@ public sealed class ActionDirector
             Sample = sample with { Position = (float)(elapsed % period), Weight = weight * weight * (3 - 2 * weight) };
             return;
         }
-        switch (active.Id)
+        switch (completion)
         {
-            case "lower_right": case "lower_left": case "come_near":
+            case Completion.SafePlace:
                 if (pet.Navigating) break;
                 if (!pet.Grounded || pet.Elevated || (pet.Center - pet.SafeGoal).Length() > .08f * pet.HalfHeight) Lost();
                 else if (pet.CanResize) Done();
                 break;
-            case "fly_to_window": case "fly_to_active_window": case "visit_window": case "climb_window": case "return_taskbar":
+            case Completion.Window: case Completion.Taskbar:
                 if (pet.Climbing || pet.Navigating) break;
-                if (!pet.Grounded || (active.Id == "return_taskbar" ? pet.Elevated : pet.AnchorHandle != target)) Lost();
+                if (!pet.Grounded || (completion == Completion.Taskbar ? pet.Elevated : pet.AnchorHandle != target)) Lost();
                 else if (pet.CanResize) Done();
                 break;
-            case "peek_window":
+            case Completion.Peek:
                 if (pet.PeekHandle == 0 || pet.PeekPhase == PeekStage.Exit) Lost();
                 else if (pet.PeekPhase == PeekStage.Watch) Done();
                 break;
-            case "exit_peek":
+            case Completion.ExitPeek:
                 if (pet.PeekHandle == 0 && pet.Grounded) Done();
                 break;
-            case "sleep":
+            case Completion.Sleep:
                 if (pet.DeepSleep) Done();
                 else if (!pet.Grounded || !pet.Resting) Lost();
                 break;
-            case "tilt_head": case "edge_look_down": case "wake_up":
+            case Completion.Habit:
                 if (!pet.Grounded) Lost();
                 else if (pet.Habit == Habit.None) Done();
                 break;
-            case "push_window": case "swing_cursor": case "tug_cursor":
+            case Completion.Play:
                 engaged |= pet.Engaged;
                 if (pet.Play == PlayPhase.Pant) End(ActionResult.Failed, "推窗未确认位移");
                 else if (!pet.Busy || pet.Play == PlayPhase.Recoil)
@@ -207,18 +250,18 @@ public sealed class ActionDirector
                     else Done();
                 }
                 break;
-            case "pounce_cursor":
+            case Completion.Pounce:
                 reached |= pet.Pounce is PouncePhase.Touch or PouncePhase.Grab;
                 if (pet.Pounce == PouncePhase.None) { if (reached) Done(); else Lost(); }
                 break;
-            case "happy_tail":
+            case Completion.Tail:
                 if (elapsed >= 2.2) Done();
                 break;
-            case "walk": case "light_jog": case "fast_run":
+            case Completion.Moving:
                 if (!pet.Grounded) Lost();
                 else if (pet.TravelSpeed > 0) Done();
                 break;
-            case "sit": case "stand":
+            case Completion.Posture:
                 if (!pet.Grounded) Lost();
                 else if (pet.Mode == (active.Id == "sit" ? Travel.Sit : Travel.Stand) && elapsed >= .24) Done();
                 break;

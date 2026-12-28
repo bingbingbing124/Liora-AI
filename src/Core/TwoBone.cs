@@ -30,7 +30,15 @@ public static class TwoBone
             var delta = towards - from;
             return from + (delta.LengthSquared() < 1e-9f ? -Vector3.UnitZ : Vector3.Normalize(delta)) * length;
         }
-        for (int k = 0; k < 32; k++)
+        // A straight two-link chain pulled back along its own axis cannot
+        // leave that line by alternating length projections alone.
+        if (held == 1)
+        {
+            var solved = Solve(root, goal, points[0] - root, lengths[0], lengths[1]);
+            points[0] = solved.Joint;
+            points[1] = solved.End;
+        }
+        else for (int k = 0; k < 32; k++)
         {
             points[held] = goal;
             for (int i = held - 1; i >= 0; i--) points[i] = Along(points[i + 1], points[i], lengths[i + 1]);

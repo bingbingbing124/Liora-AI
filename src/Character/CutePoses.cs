@@ -51,9 +51,11 @@ internal sealed partial class LimbIkController
         float w = MotionDynamics.Smooth((body.Inversion - .35f) / .5f);
         if (w <= 0) { Dangle(l, body); return; }
         var hips = PelvisAxes();
-        float kick = MathF.Sin(Clock * MathF.Tau * 1.8f + (l.Left ? 0 : MathF.PI));
-        var thigh = (-hips.Y + hips.Z * (.25f + .30f * kick) + hips.X * (.06f * l.Sign)).Normalized();
-        var shin = (-hips.Y + hips.Z * (-.15f - .45f * MathF.Max(0, -kick))).Normalized();
+        float kick = MathF.Sin(Clock * MathF.Tau * 1.8f + (l.Left ? 0 : MathF.PI)) * (.12f + .88f * body.Struggle);
+        float trail = body.LegLag;
+        var thigh = (-hips.Y + hips.Z * (.25f + .35f * kick)
+            + hips.X * ((.09f + .13f * body.Struggle) * l.Sign + .64f * trail)).Normalized();
+        var shin = (-hips.Y + hips.Z * (-.15f - .55f * MathF.Max(0, -kick)) + hips.X * trail).Normalized();
         pose.PointAt(l.A, l.B, thigh, w);
         pose.PointAt(l.B, l.End, shin, w);
     }

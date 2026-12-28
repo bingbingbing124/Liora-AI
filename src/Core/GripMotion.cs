@@ -1,6 +1,7 @@
 using System;
 using System.Numerics;
 using System.Collections.Generic;
+using DesktopPet.Character;
 
 namespace DesktopPet.Core;
 
@@ -39,6 +40,16 @@ public sealed partial class PetMotion
 {
     Vector2 pressedAt, endBias, hangOffset;
     float inverted, liftAge;
+    Suspension suspension;
+    float releaseTime, releaseDuration, releaseAngle, releaseSpeed;
+    internal float ReleasedPoseWeight => releaseDuration > 0 && !Grounded
+        ? 1 - MotionDynamics.Smooth(releaseTime / MathF.Min(.16f, releaseDuration)) : 0;
+    public float TorsoLag => suspension.TorsoLag;
+    public float HeadLag => suspension.HeadLag;
+    public float LegLag => suspension.LegLag;
+    public float Struggle => suspension.Struggle;
+    public float TailLook => suspension.Look;
+    bool InverseGrip => Grip.Leg || Grip.Part == GrabPart.Tail;
     public GripHit Grip { get; private set; }
     public float GrabResistance { get; set; } = 1;
     public float Inversion => inverted;
@@ -48,12 +59,14 @@ public sealed partial class PetMotion
     public Vector2 PullVector => Dragging ? (lastPoint - pressedAt) / StandHeight : default;
     public bool LimbHeld => Dragging && Grip.Part != GrabPart.Body;
     // Lifted by a foot or by the tail she turns upside down.
-    public bool HangingInverted => LimbHeld && !Grounded && (Grip.Leg || Grip.Part == GrabPart.Tail);
+    public bool HangingInverted => LimbHeld && !Grounded && InverseGrip;
 
     void ClearGrip()
     {
         Grip = default;
         inverted = liftAge = 0;
+        suspension = default;
+        releaseTime = releaseDuration = 0;
         endBias = hangOffset = default;
     }
     void StartGrip(Vector2 cursor, GripHit hit)
@@ -73,9 +86,11 @@ public sealed partial class PetMotion
     {
         var delta = cursor - pressedAt;
         var target = cursor + endBias;
-        float padding = StandHeight * (Grip.Leg ? .062f : Grip.Part == GrabPart.Tail ? .09f : .067f);
         if (Grounded)
         {
+            // Leave room for the pelvis to lower as she braces against an upward pull.
+            float padding = Grip.Part == GrabPart.Tail ? Math.Clamp(delta.Y, -.022f * StandHeight, 0)
+                : StandHeight * (Grip.Leg ? .062f : .067f);
             float reach = Vector2.Distance(target, Center + Grip.Root);
             // A foot or the tail pulled well up lifts her off her feet.
             bool liftLeg = (Grip.Leg || Grip.Part == GrabPart.Tail) && delta.Y < -.305f * StandHeight;
@@ -91,10 +106,17 @@ public sealed partial class PetMotion
             Grounded = false;
         }
         liftAge += dt;
-        if (Grip.Leg || Grip.Part == GrabPart.Tail)
+        if (InverseGrip)
         {
-            float inversion = Math.Clamp((-delta.Y / StandHeight - .13f) / .32f, .22f, 1);
-            inverted = float.Lerp(inverted, inversion, 1 - MathF.Exp(-9 * dt));
+            // The part beyond the cursor adds no length to the load-bearing chain.
+            float span = MathF.Max(0, Grip.Reach - endBias.Y);
+            float length = StandHeight * .17f + MathF.Min(span, ViewportHalf - .18f * StandHeight);
+            if (Grip.Part == GrabPart.Tail) length += .18f * span;
+            var drive = Math.Clamp((-delta.Y / StandHeight - .13f) / .32f, .22f, 1);
+            suspension.Step(dt, lastVelocity, StandHeight, length, settings.Gravity * UserScale,
+                Math.Clamp(GrabResistance, .6f, 1.5f), drive);
+            inverted = suspension.Inversion;
+            swing = suspension.Swing;
         }
         Angle = HangAngle + swing;
         GripTarget = cursor + Rotate(endBias, Angle);
@@ -112,5 +134,79 @@ public sealed partial class PetMotion
         var center = GripTarget - Rotate(offset, Angle);
         SetLimits(center);
         Center = Vector2.Clamp(center, Lower, Upper);
+    }
+
+    // Keep the roll continuous on release. Finish turning upright before the
+    // expected floor contact, leaving the existing collision response in charge.
+    void ReleaseInverted(float rollSpeed)
+    {
+        float v = Velocity.Y, g = settings.Gravity;
+        float drop = MathF.Max(0, Upper.Y - Center.Y);
+        float flight = (MathF.Sqrt(v * v + 2 * g * drop) - v) / g;
+        releaseDuration = Math.Clamp(.85f * flight, .08f, .36f);
+        releaseAngle = Angle;
+        releaseSpeed = Math.Clamp(rollSpeed, -5, 5);
+    }
+
+    void RecoverRoll(float dt)
+    {
+        if (releaseTime >= releaseDuration || Grounded)
+        {
+            Angle *= MathF.Exp(-12 * dt);
+            releaseDuration = 0;
+            return;
+        }
+        releaseTime += dt;
+        float u = MathF.Min(1, releaseTime / releaseDuration);
+        Angle = (1 - u) * (1 - u) * ((1 + 2 * u) * releaseAngle + u * releaseDuration * releaseSpeed);
+    }
+}
+
+// Screen-space pendulum under an accelerating grip. Substep both the load
+// and its followers so a change in input cadence does not change their order.
+struct Suspension
+{
+    Vector2 velocity;
+    float angle, speed, flipSpeed;
+    float trunk, trunkSpeed, head, headSpeed, leg, legSpeed;
+    public float Inversion { get; private set; }
+    public float Swing => .94f * MathF.Tanh(angle / .94f);
+    public float Speed => speed * (1 - Swing * Swing / (.94f * .94f));
+    public float TorsoLag => .44f * MathF.Tanh((trunk - Swing) / .55f);
+    public float HeadLag => .25f * MathF.Tanh((head - trunk) / .38f);
+    public float LegLag => .38f * MathF.Tanh((leg - Swing) / .55f);
+    public float Struggle { get; private set; }
+    public float Look { get; private set; }
+
+    public void Step(float dt, Vector2 input, float height, float length, float gravity, float resistance, float lift)
+    {
+        if (dt <= 0) return;
+        int count = (int)MathF.Ceiling(dt * 240);
+        float h = dt / count;
+        float omega = MathF.Sqrt(gravity / length);
+        var limited = input / MathF.Max(1, input.Length() / (height * 8));
+        for (int i = 0; i < count; i++)
+        {
+            // The tangential impulse depends on the change of pivot velocity.
+            var impulse = (limited - velocity) * (1 - MathF.Exp(-h * 55));
+            velocity += impulse;
+            float a = Swing;
+            speed += (impulse.X * MathF.Cos(a) + impulse.Y * MathF.Sin(a)) / length;
+            speed -= h * (omega * omega * angle + omega * .94f * resistance * speed);
+            angle += speed * h;
+            Inversion = Follow(Inversion, ref flipSpeed, lift, 15, 1, h);
+            trunk = Follow(trunk, ref trunkSpeed, Swing, 17, .76f, h);
+            head = Follow(head, ref headSpeed, trunk, 15, .73f, h);
+            leg = Follow(leg, ref legSpeed, Swing, 12, .66f, h);
+            float effort = MathF.Min(1, velocity.Length() / (height * 3) + .09f * MathF.Abs(Speed));
+            Struggle = float.Lerp(Struggle, effort, 1 - MathF.Exp(-h * (effort > Struggle ? 12 : 3)));
+            Look = float.Lerp(Look, MathF.Tanh(2.4f * trunk), 1 - MathF.Exp(-h * 6));
+        }
+    }
+
+    static float Follow(float value, ref float rate, float goal, float frequency, float damping, float h)
+    {
+        rate += h * frequency * (frequency * (goal - value) - 2 * damping * rate);
+        return value + h * rate;
     }
 }

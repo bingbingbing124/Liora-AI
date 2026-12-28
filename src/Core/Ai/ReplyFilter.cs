@@ -9,30 +9,53 @@ namespace DesktopPet.Core.Ai;
 
 public sealed record CompanionCommand(string Name, string Target = "")
 {
-    public static readonly string[] Names =
-    [
-        "walk","light_jog","fast_run","sit","sleep","wake_up","fly_to_active_window","fly_to_window",
-        "return_taskbar","lower_right","lower_left","come_near","climb_window","peek_window","exit_peek","pounce_cursor",
-        "swing_cursor","tilt_head","edge_look_down","happy_tail",
-        .. ActionCatalog.All.Where(x => x.ModelAllowed).Select(x => x.Id)
-    ];
-    public static bool Allowed(string name) => name is not ("push_window" or "tug_cursor") && Names.Contains(name);
+    public static readonly string[] Names = ActionCatalog.Entries.Where(x => x.Allows(ActionSource.Model)).Select(x => x.Id).ToArray();
+    public static bool Allowed(string name) => ActionCatalog.Lookup(name)?.Allows(ActionSource.Model) == true;
+    public bool Valid => Allowed(Name) && (ActionCatalog.Lookup(Name)!.Keyword
+        ? Target.Length is > 0 and <= 128 && !string.IsNullOrWhiteSpace(Target) : Target.Length == 0);
+    public static string Protocol(IEnumerable<string> names) => string.Join("\n", names.Where(Allowed)
+        .Select(name => ActionCatalog.Lookup(name)!)
+        .Select(item => $"[ACT:{item.Id}{(item.Keyword ? ":窗口标题关键词" : "")}] {item.Description}{Condition(item)}"));
+
+    static string Condition(ActionDefinition item)
+    {
+        string pose = item.Pose switch
+        {
+            StartPose.Seated => "坐稳后",
+            StartPose.Stand => "站姿",
+            StartPose.StandOrSit => "站或坐稳",
+            StartPose.Elevated => "高处",
+            StartPose.Resting => "休息中",
+            StartPose.Peeking => "探头中",
+            _ => "停稳"
+        };
+        string duration = item switch
+        {
+            Performance { Daily: { } daily } => FormattableString.Invariant($"，{daily.Seconds:0.#}秒"),
+            { ShortDesk: not null } => "，约15秒",
+            _ => ""
+        };
+        return $"（{pose}{duration}）";
+    }
+
     public static CompanionCommand? Parse(string body)
     {
         var pair = body.Split(':', 2, StringSplitOptions.TrimEntries);
         var name = pair[0].ToLowerInvariant();
-        if (name == "fly_to_window") return pair.Length == 2 && pair[1].Length is > 0 and <= 128 ? new(name, pair[1]) : null;
+        if (ActionCatalog.Lookup(name)?.Keyword == true)
+            return pair.Length == 2 && pair[1].Length is > 0 and <= 128 ? new(name, pair[1]) : null;
         // Recognize retired tags to strip them from speech and report a local denial.
         return pair.Length == 1 && (Allowed(name) || name is "push_window" or "tug_cursor") ? new(name) : null;
     }
 }
 
 public enum ResponseCue { None, Comfort, Praise, Joy, Shy, Puzzled, Sulk, Tease }
-public enum Atmosphere { None, Relax, Focus, Play, Sleepy, Cancel }
+public enum Atmosphere { None, Relax, Focus, Play, Sleepy, Cancel, SelfPlay, StayNear, Work }
 
 public sealed record CompanionReply(string Text, CompanionCommand[] Actions,
     ResponseCue Cue = ResponseCue.None, Atmosphere Vibe = Atmosphere.None)
 {
+    public bool ActionsDiscarded { get; init; }
     public bool Silent => Text.Length == 0;
 }
 
@@ -40,20 +63,22 @@ public sealed class ReplyFilter(int limit = 0)
 {
     readonly StringBuilder visible = new(), token = new();
     readonly List<CompanionCommand> actions = [];
-    int depth, brackets;
+    readonly Stack<string> thoughts = new();
+    int brackets, actionCount;
+    bool unknown, textAfterAction;
     bool silent, inTarget;
     ResponseCue cue;
     Atmosphere vibe;
     bool malformed;
     int length;
     int targetStart;
-    static bool IsThought(string inner)
+    static string? Thought(string inner)
     {
         var name = inner.TrimStart('/').TrimStart().Split(new[] { ' ', '\t', '\n', '\r', '/' }, 2)[0].ToLowerInvariant();
-        return name is "think" or "thinking" or "reasoning_content" or "reasoning";
+        return name is "think" or "thinking" or "reasoning_content" or "reasoning" ? name : null;
     }
     char closing;
-    public bool HasContent => visible.Length > 0 || silent || actions.Count > 0;
+    public bool HasContent => visible.Length > 0 || silent || actionCount > 0;
     public string VisibleText => silent ? "" : Truncate(visible.ToString().Trim());
     string Truncate(string s)
     {
@@ -77,6 +102,7 @@ public sealed class ReplyFilter(int limit = 0)
             // delimiter still overrides an action, so it cannot expose a thought.
             if (closing == ']' && c == '<' && token.ToString().TrimStart().StartsWith("ACT", StringComparison.OrdinalIgnoreCase))
             {
+                if (inTarget || token.Length >= 512) malformed = true;
                 inTarget = true;
                 targetStart = token.Length;
                 if (token.Length < 512) token.Append(c);
@@ -86,16 +112,18 @@ public sealed class ReplyFilter(int limit = 0)
             {
                 inTarget = false;
                 string targetTag = token.ToString()[Math.Min(targetStart + 1, token.Length)..].Trim();
-                if (IsThought(targetTag))
+                if (Thought(targetTag) is { } nested)
                 {
-                    depth++;
+                    malformed = true;
+                    thoughts.Push(nested);
                     closing = default;
                     token.Clear();
                     continue;
                 }
             }
-            if (c == '<' || depth == 0 && c == '[' && closing == 0)
+            if (c == '<' || thoughts.Count == 0 && c == '[' && closing == 0)
             {
+                if (closing != 0) malformed = true;
                 brackets = 0;
                 inTarget = false;
                 closing = c == '<' ? '>' : ']';
@@ -106,16 +134,20 @@ public sealed class ReplyFilter(int limit = 0)
             {
                 if (c == closing && brackets == 0)
                 {
+                    if (inTarget) malformed = true;
                     inTarget = false;
                     var inner = token.ToString().Trim();
                     if (closing == '>')
                     {
-                        if (IsThought(inner))
+                        if (Thought(inner) is { } thought)
                         {
-                            if (inner.StartsWith('/')) depth = Math.Max(0, depth - 1);
-                            else if (!inner.EndsWith('/')) depth++;
+                            if (inner.StartsWith('/'))
+                            {
+                                if (!thoughts.TryPop(out var opened) || opened != thought) malformed = true;
+                            }
+                            else if (!inner.EndsWith('/')) thoughts.Push(thought);
                         }
-                        else if (depth == 0 && !silent && visible.Length < 32768) visible.Append('<').Append(inner).Append('>');
+                        else if (thoughts.Count == 0 && !silent && visible.Length < 32768) visible.Append('<').Append(inner).Append('>');
                     }
                     else if (inner.Equals("SILENT", StringComparison.OrdinalIgnoreCase)) silent = true;
                     else if (inner.StartsWith("FEEL", StringComparison.OrdinalIgnoreCase))
@@ -129,8 +161,23 @@ public sealed class ReplyFilter(int limit = 0)
                     else if (inner.StartsWith("ACT", StringComparison.OrdinalIgnoreCase))
                     {
                         var value = inner[3..].TrimStart();
-                        if (value.StartsWith(':') && actions.Count < 8 && CompanionCommand.Parse(value[1..]) is { } a) actions.Add(a);
-                        else malformed = true;
+                        if (!value.StartsWith(':') || ++actionCount > CompanionActions.MaxSteps) malformed = true;
+                        else
+                        {
+                            var body = value[1..].Trim();
+                            if (CompanionCommand.Parse(body) is { } a)
+                            {
+                                if (a.Target.Contains("[ACT", StringComparison.OrdinalIgnoreCase) ||
+                                    a.Target.Contains("[FEEL", StringComparison.OrdinalIgnoreCase) ||
+                                    a.Target.Contains("[VIBE", StringComparison.OrdinalIgnoreCase) ||
+                                    a.Target.Contains("[SILENT", StringComparison.OrdinalIgnoreCase)) malformed = true;
+                                actions.Add(a);
+                            }
+                            else if (body.Length is > 0 and <= 64 && char.IsAsciiLetter(body[0]) &&
+                                body.All(c => char.IsAsciiLetterOrDigit(c) || c == '_') &&
+                                !CompanionCommand.Allowed(body.ToLowerInvariant())) unknown = true;
+                            else malformed = true;
+                        }
                     }
                     else
                     {
@@ -148,7 +195,11 @@ public sealed class ReplyFilter(int limit = 0)
                 }
                 continue;
             }
-            if (!silent && depth == 0 && visible.Length < 32768) visible.Append(c);
+            if (!silent && thoughts.Count == 0 && visible.Length < 32768)
+            {
+                if (actionCount > 0 && !char.IsWhiteSpace(c)) textAfterAction = true;
+                visible.Append(c);
+            }
         }
     }
     static bool ParseTag<T>(string tag, out T value) where T : struct, Enum
@@ -158,19 +209,23 @@ public sealed class ReplyFilter(int limit = 0)
             Enum.IsDefined(value) && !value.Equals(default(T)) && value.ToString().Equals(tag[5..], StringComparison.OrdinalIgnoreCase);
     }
 
-    public CompanionReply Finish() => new(VisibleText, actions.ToArray(), cue, vibe);
+    public CompanionReply Finish() => unknown
+        ? new(VisibleText, []) { ActionsDiscarded = true }
+        : new(VisibleText, actions.ToArray(), cue, vibe);
 
     // The transport can stream fragments. Only a complete, bounded turn is presentable.
-    public CompanionReply FinishValidated()
+    public CompanionReply FinishValidated(string key = "")
     {
         string raw = visible.ToString().Trim();
-        if (malformed || closing != 0 || depth != 0 || brackets != 0 || actions.Count > CompanionActions.MaxSteps ||
+        if (SharingPolicy.Confidential(raw, key)) throw new PrivateContentException();
+        if (malformed || closing != 0 || thoughts.Count != 0 || brackets != 0 ||
+            unknown && (textAfterAction || raw.IndexOfAny(['[', ']', '<', '>']) >= 0) ||
             raw.Length > 4096 || raw.StartsWith('{') || raw.StartsWith('[') || raw.Contains("```") ||
             raw.Contains("{\"") || raw.Contains("Traceback (most recent call") || raw.Contains("System.Exception:") ||
-            silent && (cue != ResponseCue.None || vibe != Atmosphere.None) ||
+            silent && (cue != ResponseCue.None || vibe != Atmosphere.None && !(vibe == Atmosphere.Focus && actionCount == 0)) ||
             raw.Contains("[ACT", StringComparison.OrdinalIgnoreCase) || raw.Contains("[VIBE", StringComparison.OrdinalIgnoreCase) ||
             raw.Contains("[FEEL", StringComparison.OrdinalIgnoreCase) || raw.Any(c => char.IsControl(c) && !char.IsWhiteSpace(c)) ||
-            (!silent && raw.Length == 0 && actions.Count == 0))
+            (!silent && raw.Length == 0 && actionCount == 0))
             throw new InvalidDataException();
         return Finish();
     }

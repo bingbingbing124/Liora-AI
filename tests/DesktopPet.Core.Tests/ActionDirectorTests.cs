@@ -86,6 +86,67 @@ public class ActionDirectorTests
     }
 
     [Fact]
+    public void CatalogCoversExistingSourcesAndProtocol()
+    {
+        foreach (var item in ActionCatalog.Entries)
+        {
+            Assert.Same(item, ActionCatalog.Lookup(item.Id));
+            Assert.NotEmpty(item.Label);
+            Assert.NotEmpty(item.Description);
+            Assert.InRange(item.Timeout, 1, 30);
+            Assert.Equal(item.Allows(ActionSource.Model), CompanionCommand.Names.Contains(item.Id));
+            if (item.Allows(ActionSource.Model))
+            {
+                var tag = item.Id + (item.Keyword ? ":窗口标题关键词" : "");
+                Assert.Contains("[ACT:" + tag + "] " + item.Description, seen.Prompt(new AiSettings { Titles = true }));
+                Assert.True(CompanionCommand.Parse(tag)!.Valid);
+            }
+            if (item.Mode.HasValue || item.Menu.HasValue) Assert.True(item.Allows(ActionSource.Tray));
+        }
+        foreach (var intent in Enum.GetValues<Intent>().Except([Intent.None]))
+            Assert.Equal(intent, ActionCatalog.Lookup(ActionCatalog.Name(intent))!.Intent);
+        foreach (var menu in Enum.GetValues<DesktopAction>()) Assert.Equal(menu, ActionCatalog.TrayItem(menu).Menu);
+        foreach (var mode in Enum.GetValues<Travel>()) Assert.Equal(mode, ActionCatalog.TravelItem(mode).Mode);
+        Assert.Equal("exit_peek", ActionCatalog.TrayItem(DesktopAction.Peek, true).Id);
+        Assert.Equal(new[] { "wave", "breathe", "bow" }, ActionCatalog.Clips.Where(x => x.Daily == null && x.Allows(ActionSource.Model)).Select(x => x.Id));
+        Assert.Equal(48, CompanionCommand.Names.Length);
+        Assert.False(actions.Start("lower_right", ActionSource.Tray, now, pet, () => throw new Exception()));
+    }
+
+    [Fact]
+    public void OffersCheckPoseAndPermissionAgainAtDispatch()
+    {
+        string[] Offer(bool quiet = false, bool titles = false) =>
+            ActionOffer.Available(pet, new(true, true, true), actions, quiet, titles, new(1000, 640));
+        Assert.Contains("wave", Offer());
+        Assert.DoesNotContain("fly_to_window", Offer());
+        Assert.Contains("fly_to_window", Offer(titles: true));
+        Assert.DoesNotContain("walk", Offer(quiet: true));
+        Assert.DoesNotContain("edge_look_down", Offer());
+        pet.Choose(Travel.Sit);
+        Assert.DoesNotContain("bow", Offer());
+        Assert.True(pet.StartHabit(Intent.Nap));
+        Assert.Equal(new[] { "wake_up" }, Offer());
+        pet.EndHabit();
+        queue.Enqueue([new("pounce_cursor"), new("sit")], seen, now);
+        Step(20);
+        Assert.False(queue.Locked(now));
+        Assert.Empty(log.OfType<ActionStarted>());
+    }
+
+    [Fact]
+    public void NoSequenceCanBypassTheOfferOrUseAFilteredWindow()
+    {
+        queue.Enqueue([new("wave"), new("sit")], seen with { Offered = ["wave"] }, now);
+        Step(120);
+        Assert.Equal(ActionResult.Denied, actions.Last?.Result);
+        queue.Enqueue([new("fly_to_window", "fixture"), new("sit")], seen with { Private = true }, now);
+        Step(120);
+        Assert.False(queue.Locked(now));
+        Assert.Empty(log.OfType<ActionStarted>());
+    }
+
+    [Fact]
     public void GuardedReplayAndGrabDoNotLeak()
     {
         Assert.True(actions.Start("wave", ActionSource.Tray, now, pet));
@@ -300,6 +361,178 @@ public class ActionDirectorTests
     }
 
     static string Root => Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../.."));
+
+    [Theory]
+    [InlineData("loosen", false, true)]
+    [InlineData("stretch_up", false, false)]
+    [InlineData("offer_hand", false, true)]
+    [InlineData("listen_in", false, false)]
+    [InlineData("bashful", false, false)]
+    [InlineData("blink_tilt", false, false)]
+    [InlineData("wing_flick", false, true)]
+    [InlineData("seat_swing", true, true)]
+    [InlineData("seat_ease", true, false)]
+    [InlineData("eat_watermelon", false, false)]
+    [InlineData("eat_meal", false, false)]
+    [InlineData("chew_gpu", false, false)]
+    [InlineData("drink_milk_tea", false, false)]
+    [InlineData("play_phone", false, false)]
+    [InlineData("read_book", true, false)]
+    [InlineData("taste_ice", false, false)]
+    [InlineData("sneak_bite", false, false)]
+    [InlineData("share_donut", false, false)]
+    [InlineData("play_console", true, false)]
+    [InlineData("book_peek", false, false)]
+    [InlineData("check_mirror", false, false)]
+    [InlineData("count_coins", true, false)]
+    [InlineData("inspect_gem", false, false)]
+    [InlineData("palm_spell", false, false)]
+    public void DailyClipsRespectSourcesReplayAndReleaseOnGrab(string id, bool seated, bool look)
+    {
+        var clip = ActionCatalog.Find(id)!;
+        Assert.Equal(look, clip.Daily!.FreeLook);
+        Assert.InRange(clip.Daily.Seconds, 1f, clip.Prop == null ? 4f : 7f);
+        Assert.Equal(id is not ("wing_flick" or "blink_tilt"), CompanionCommand.Allowed(id));
+        pet.Choose(seated ? Travel.Stand : Travel.Sit);
+        if (clip.Pose == StartPose.StandOrSit)
+        {
+            Assert.True(actions.Start(id, ActionSource.Gallery, now, pet));
+            actions.Interrupt("切换姿态");
+        }
+        else Assert.False(actions.Start(id, ActionSource.Gallery, now, pet));
+        if (seated && clip.Pose != StartPose.StandOrSit) Assert.False(clip.Fits(pet, prepareStand: true));
+        pet.Choose(seated ? Travel.Sit : Travel.Stand);
+        foreach (var source in new[] { ActionSource.Model, ActionSource.Autonomous })
+        {
+            Assert.Equal(clip.Allows(source), actions.Start(id, source, now, pet));
+            actions.Interrupt("切换来源");
+        }
+        var player = new ActionDirector(bus, c => c.Daily!.Seconds);
+        void Advance(int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                now += Dt;
+                pet.Step(Dt);
+                player.Advance(now, Dt, pet);
+            }
+        }
+        for (int pass = 0; pass < 2; pass++)
+        {
+            Assert.True(player.Start(id, ActionSource.Tray, now, pet));
+            Advance(20);
+            Assert.Equal(1f, player.Sample!.Value.Weight);
+            Advance((int)(clip.Daily.Seconds / Dt));
+            Assert.Null(player.Sample);
+            Assert.Equal(ActionResult.Completed, player.Last!.Result);
+            Assert.Equal(seated ? Travel.Sit : Travel.Stand, pet.Mode);
+        }
+        Assert.True(player.Start(id, ActionSource.Gallery, now, pet));
+        Advance(32);
+        pet.Grab(pet.Center, now);
+        Advance(1);
+        Assert.Null(player.Sample);
+        Assert.Equal(ActionResult.Interrupted, player.Last!.Result);
+        Assert.True(pet.Dragging);
+    }
+
+    [Fact]
+    public void PropContactRejectsSpeechMissesAndStaleRuns()
+    {
+        var contact = new PropContact();
+        contact.Reset(11);
+        Assert.False(contact.Touch(11, 1, 3.01f, false));
+        Assert.False(contact.Touch(11, 1, float.NaN, false));
+        Assert.False(contact.Touch(11, 1, 0, true));
+        Assert.Equal(0, contact.Mask);
+        Assert.True(contact.Touch(11, 1, 3, false));
+        Assert.False(contact.Touch(11, 1, 0, false));
+        Assert.True(contact.Touch(11, 2, 0, false));
+        Assert.Equal(3, contact.Mask);
+        contact.Reset(12);
+        Assert.False(contact.Touch(11, 1, 0, false));
+        Assert.Equal(0, contact.Mask);
+        Assert.True(contact.Touch(12, 2, 0, false));
+        Assert.Equal(2, contact.Mask);
+    }
+
+    [Fact]
+    public void PropsHaveAssetsAndReachEveryContactAtLowFrameRates()
+    {
+        var clips = ActionCatalog.Clips.Where(c => c.Prop != null).ToArray();
+        Assert.InRange(clips.Length, 15, 25);
+        Assert.All(clips, clip => Assert.Contains(clip.Id, CompanionCommand.Names));
+        foreach (var clip in clips)
+        {
+            var prop = clip.Prop!;
+            Assert.False(string.IsNullOrEmpty(prop.Group));
+            Assert.True(prop.Left.HasValue || prop.Right.HasValue);
+            foreach (var name in prop.Models ?? [])
+                Assert.True(File.Exists(Path.Combine(Root, "assets", "props", name + ".glb")));
+            foreach (int rate in new[] { 10, 24, 60 })
+            {
+                var contact = new PropContact();
+                contact.Reset(1);
+                int count = 0;
+                for (int frame = 0; frame < rate * clip.Daily!.Seconds; frame++)
+                    for (int bite = 1; bite <= prop.Portions; bite++)
+                        if (prop.Lift(frame / (rate * clip.Daily.Seconds), bite) >= .999f &&
+                            contact.Touch(1, bite, 0, false)) count++;
+                Assert.Equal(prop.Portions, count);
+            }
+        }
+    }
+
+    [Fact]
+    public void MissingBowlOnlyBlocksMealsAndDoesNotInterruptAnExistingRun()
+    {
+        var player = new ActionDirector(bus, c => c.Prop?.Models?.Contains("bowl") == true ? 0 : c.Daily!.Seconds);
+        Assert.False(player.Start("eat_meal", ActionSource.Tray, now, pet));
+        Assert.Equal(ActionResult.Failed, player.Last!.Result);
+        Assert.True(player.Start("drink_milk_tea", ActionSource.Tray, now, pet));
+        long run = player.Owner;
+        Assert.False(player.Start("eat_meal", ActionSource.Tray, now, pet));
+        Assert.Equal(run, player.Sample!.Value.Run);
+        player.Interrupt("隐藏");
+        player.Interrupt("停止");
+        Assert.Single(log.OfType<ActionEnded>(), e => e.Run == run);
+        Assert.True(player.Start("drink_milk_tea", ActionSource.Tray, now, pet));
+        Assert.False(player.Finish(run, ActionResult.Completed, "迟到"));
+        Assert.NotNull(player.Sample);
+    }
+
+    [Fact]
+    public void StandingUpReleasesSeatedDetail()
+    {
+        pet.Choose(Travel.Sit);
+        Assert.True(actions.Start("seat_swing", ActionSource.Tray, now, pet));
+        Step(18);
+        pet.Choose(Travel.Stand);
+        Step();
+        Assert.Null(actions.Sample);
+        Assert.Equal(ActionResult.Interrupted, actions.Last!.Result);
+    }
+
+    [Fact]
+    public void DailyAssetsHaveOnlyReviewedTracksAndRejectBadRotations()
+    {
+        var exports = File.ReadAllText(Path.Combine(Root, "export_presets.cfg"));
+        var imported = ActionCatalog.Clips.Where(c => c.Daily?.Tracks != null).ToArray();
+        Assert.Equal(3, imported.Length);
+        foreach (var clip in imported)
+        {
+            string path = $"config/gestures/{clip.Id}.json";
+            Assert.Contains(path, exports);
+            var data = JsonSerializer.Deserialize<Dictionary<string, float[][]>>(File.ReadAllText(Path.Combine(Root, path)))!;
+            var motion = clip.Daily!;
+            motion.Validate(data);
+            data.Add("hips", data.Values.First());
+            Assert.Throws<InvalidDataException>(() => motion.Validate(data));
+            data.Remove("hips");
+            data.Values.First()[0][0] = float.NaN;
+            Assert.Throws<InvalidDataException>(() => motion.Validate(data));
+        }
+    }
 
     [Fact]
     public void EmbeddedBowMatchesMappedRotationsAndRejectsInvalidInput()

@@ -16,7 +16,8 @@ public partial class Main
 
     void SilenceAutonomy()
     {
-        if (director.Current?.Source == ActionSource.Autonomous)
+        if (director.Current is { Source: ActionSource.Autonomous } run &&
+            (run.Id != "companion_office" || tray?.Quiet == true || input.Blocked))
             director.Interrupt("安静陪伴");
         if (automaticPlay) CancelPlay();
         // A walk can continue after its action has reported the first step.

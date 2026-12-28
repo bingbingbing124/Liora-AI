@@ -79,7 +79,12 @@ public partial class Main
         int turn, compilations;
         public int Requests;
         public bool DelayNext;
-        public readonly TaskCompletionSource<HttpResponseMessage> Late = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string? Expected, Result;
+        public int Matched;
+        public bool ProtocolReady, CheckIntents;
+        public string[] Required = [];
+        public string? Excluded;
+        public TaskCompletionSource<HttpResponseMessage> Late = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool LateStarted;
         public bool SawFact, SawImage, ChatNickname, CompileNickname;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -89,7 +94,20 @@ public partial class Main
             {
                 var bytes = body.ReadAsByteArrayAsync(ct).GetAwaiter().GetResult();
                 using var doc = System.Text.Json.JsonDocument.Parse(bytes);
-                string system = doc.RootElement.GetProperty("messages")[0].GetProperty("content").GetString()!;
+                var messages = doc.RootElement.GetProperty("messages");
+                string system = messages[0].GetProperty("content").GetString()!;
+                if (Expected != null && messages[messages.GetArrayLength() - 1].GetProperty("content").GetString() == Expected)
+                {
+                    ProtocolReady = (Required.Length > 0 ? Required : new[] { "wave", "breathe", "bow", "lower_right", "sit" })
+                        .All(id => system.Contains($"[ACT:{id}]")) &&
+                        !new[] { "jump", "fly", "tug_cursor", "push_window", "desk_office", "blink_tilt", "wing_flick" }.Any(id => system.Contains($"[ACT:{id}]"));
+                    if (CheckIntents) ProtocolReady &= system.Contains("[VIBE:SelfPlay]") &&
+                        system.Contains("[VIBE:Work]") && system.Contains("[VIBE:StayNear]") &&
+                        !system.Contains("[ACT:companion_office]") &&
+                        !system.Contains("[ACT:pounce_cursor]");
+                    if (Excluded != null && system.Contains($"[ACT:{Excluded}]")) ProtocolReady = false;
+                    Interlocked.Increment(ref Matched);
+                }
                 ChatNickname = system.Contains("小霜");
                 SawFact = system.Contains("明天下午答辩") || system.Contains(@"\u7B54\u8FA9");
                 SawImage = System.Text.Encoding.UTF8.GetString(bytes).Contains("data:image/jpeg");
@@ -116,6 +134,14 @@ public partial class Main
                     Content = new StringContent(compilations++ == 0 ?
                         """{"choices":[{"message":{"content":"{\"weights\":{\"peek\":1.6},\"summary\":\"好奇又警惕\"}"}}]}""" :
                         """{"choices":[{"message":{"content":"invalid"}}]}""")
+                });
+            }
+            if (Result != null)
+            {
+                var data = System.Text.Json.JsonSerializer.Serialize(new { choices = new[] { new { delta = new { content = Result } } } });
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("data: " + data + "\n\ndata: [DONE]\n\n")
                 });
             }
             const string chat = """
@@ -261,6 +287,163 @@ public partial class Main
                     ai.Mood.Active(Time.GetTicksUsec() / 1e6) == Atmosphere.None;
             default: return false;
         }
+    }
+
+    int reviewBefore, historyBefore, matchedBefore, motionStage;
+    public bool ProbeFeedback(string stage, string input, string output, int history, int review)
+    {
+        if (!runtimeProbe || fixtureAnswer is not { } mock || ai == null ||
+            !OS.GetCmdlineUserArgs().Contains("--test-feedback")) return false;
+        switch (stage)
+        {
+            case "enable":
+                ai.ProbeEnable();
+                ai.ProbeOverlay.Clear();
+                ai.Trace = true;
+                events.Received += message =>
+                {
+                    if (message is Core.ActionStarted { Source: Core.ActionSource.Model } start)
+                        motionStage = (motionStage, start.Id) switch
+                        {
+                            (0, "lower_right") => 1,
+                            (2, "sit") when body.Grounded && body.CanResize && body.Center.X > 1700 => 3,
+                            _ => -1
+                        };
+                    if (message is Core.ActionEnded { Source: Core.ActionSource.Model, Result: Core.ActionResult.Completed } end)
+                        motionStage = (motionStage, end.Id) switch
+                        {
+                            (1, "lower_right") when body.Grounded && body.CanResize => 2,
+                            (3, "sit") when body.Mode == Core.Travel.Sit => 4,
+                            _ => -1
+                        };
+                };
+                return ai.Running;
+            case "auto": case "send": case "defer":
+                reviewBefore = ai.ProbeOverlay.ReviewCount;
+                historyBefore = ai.ProbeHistory;
+                matchedBefore = mock.Matched;
+                mock.Expected = input;
+                mock.Result = output;
+                mock.DelayNext = stage == "defer";
+                if (mock.DelayNext) mock.Late = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (stage == "auto") ai.ProbeAutomatic();
+                else ai.ProbeTurn(input);
+                return ai.ProbeWaiting;
+            case "sent": return Volatile.Read(ref mock.Matched) == matchedBefore + 1 && mock.ProtocolReady;
+            case "timeout": ai.ProbeTimeout(); return true;
+            case "release": return mock.Late.TrySetResult(new(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"choices":[{"message":{"content":"迟到[ACT:sit][VIBE:Play]"}}]}""")
+            });
+            case "done":
+                return !ai.ProbeWaiting && !ai.Speaking && ai.ProbeHistory == historyBefore + history &&
+                    ai.ProbeOverlay.ReviewCount == reviewBefore + review &&
+                    ai.Mood.Active(Time.GetTicksUsec() / 1e6) == Atmosphere.None &&
+                    motionStage == (input == "sit" ? 4 : 0);
+            default: return false;
+        }
+    }
+
+    int dailyStep;
+    public string ProbeIntent(string stage, string line, string answer)
+    {
+        if (!runtimeProbe || fixtureAnswer is not { } mock || ai == null || tray?.Autonomous != true ||
+            !OS.GetCmdlineUserArgs().Contains("--test-intent")) return "failed";
+        double now = Time.GetTicksUsec() / 1e6;
+        if (stage == "enable")
+        {
+            ai.ProbeEnable();
+            body.RestorePosition(new("", dpi, .5f, 1));
+            for (int i = 0; i <= 30; i++) focusBuffer.Sample(now - 3 + i * .1, true, false);
+            mock.CheckIntents = true;
+            mock.Required = Core.ActionCatalog.Entries.Where(a => a.Allows(Core.ActionSource.Model) &&
+                (a is Core.Performance { Daily: not null } || a.ShortDesk != null)).Select(a => a.Id).ToArray();
+            return mock.Required.Length == 25 && ai.Running ? "ready" : "failed";
+        }
+        if (stage == "send")
+        {
+            // Hold the same physical conditions for unrelated utterances.
+            body.RestorePosition(new("", dpi, .5f, 1));
+            matchedBefore = mock.Matched;
+            mock.Expected = line;
+            mock.Result = answer;
+            ai.ProbeTurn(line);
+            return ai.ProbeWaiting ? "waiting" : "failed";
+        }
+        if (ai.ProbeWaiting) return "waiting";
+        if (!focusBuffer.Reading || !mock.ProtocolReady || mock.Matched != matchedBefore + 1 ||
+            mock.Requests != mock.Matched) return "failed";
+        var mood = ai.Mood.Active(now);
+        if (stage == "stop")
+            return mood == Atmosphere.None && director.Desk == null && animation.Furniture?.Root.Visible != true &&
+                director.OwnerResult is { Id: "companion_office", Result: Core.ActionResult.Interrupted } ? "done" : "failed";
+        if (stage == "Work")
+            return mood == Atmosphere.Work && director.Current?.Id == "companion_office" &&
+                director.Desk is { Beat: Core.DeskBeat.Type, Time: > 1 } && animation.Furniture?.Root.Visible == true
+                ? "done" : "waiting";
+        if (stage == "StayNear")
+            return mood == Atmosphere.StayNear && body.Grounded && !body.Navigating &&
+                director.OwnerResult is { Id: "come_near", Result: Core.ActionResult.Completed } &&
+                (body.Center - body.SafeGoal).Length() < 2 ? "done" : "waiting";
+        if (stage == "Focus") return ai.Focused && !ai.Speaking && !ai.OverlayVisible ? "done" : "waiting";
+        if (stage == "Cancel") return mood == Atmosphere.None && !ai.Speaking ? "done" : "waiting";
+        bool solo = stage == "SelfPlay";
+        if (solo && (mood != Atmosphere.SelfPlay || body.Center.X < 1700 || body.Mode != Core.Travel.Sit) ||
+            !solo && !ai.Focused) return "waiting";
+        string clip = solo ? "play_console" : "read_book";
+        if (director.Sample is { Position: > 1.7f } sample && sample.Clip.Id == clip && animation.Props.Visible)
+            return "capture";
+        return director.OwnerResult is { Result: Core.ActionResult.Completed } end && end.Id == clip &&
+            !animation.Props.Visible ? "done" : "waiting";
+    }
+
+    public string ProbeDaily(string stage, string line, string sequence)
+    {
+        if (!runtimeProbe || fixtureAnswer is not { } mock || ai == null ||
+            !OS.GetCmdlineUserArgs().Contains("--test-daily")) return "failed";
+        if (stage == "enable")
+        {
+            ai.ProbeEnable();
+            body.RestorePosition(new("", dpi, .5f, 1));
+            events.Received += message =>
+            {
+                if (message is not Core.ActionEnded { Source: Core.ActionSource.Model } end) return;
+                if (mock.Excluded == end.Id && end.Result == Core.ActionResult.Denied) return;
+                if (dailyStep < 0 || dailyStep >= mock.Required.Length || mock.Required[dailyStep] != end.Id ||
+                    end.Result != Core.ActionResult.Completed ||
+                    end.Id == "lower_right" && (!body.CanResize || body.Center.X < 1700) ||
+                    end.Id == "seat_swing" && body.Mode != Core.Travel.Sit) dailyStep = -1;
+                else dailyStep++;
+            };
+            return ai.Running ? "ready" : "failed";
+        }
+        if (stage == "send")
+        {
+            dailyStep = 0;
+            matchedBefore = mock.Matched;
+            // The corner fixture deliberately leaves too little room for a desk.
+            if (sequence == "work_brief") body.RestorePosition(new("", dpi, .5f, 1));
+            mock.Excluded = sequence == "unavailable" ? "drink_milk_tea" : null;
+            mock.Required = mock.Excluded != null ? ["sit"] : sequence.Split(',');
+            mock.Expected = line;
+            mock.Result = "好呀。" + string.Concat(mock.Required.Select(id => $"[ACT:{id}]")) +
+                (sequence == "work_brief" ? "[VIBE:Focus]" : "");
+            if (mock.Excluded != null) mock.Result = "坐着先歇会儿。[ACT:sit][ACT:drink_milk_tea][VIBE:Play]";
+            ai.ProbeTurn(line);
+            return ai.ProbeWaiting ? "waiting" : "failed";
+        }
+        if (ai.ProbeWaiting) return "waiting";
+        if (mock.Matched != matchedBefore + 1 || !mock.ProtocolReady || dailyStep < 0) return "failed";
+        if (mock.Excluded != null)
+            return dailyStep == 0 && director.Last?.Result == Core.ActionResult.Denied && !ai.Speaking &&
+                ai.Mood.Active(Time.GetTicksUsec() / 1e6) == Atmosphere.None ? "done" : "waiting";
+        if (director.Sample is { Position: > 1.7f } sample &&
+            (sample.Clip.Prop == null || animation.Props.Visible)) return sample.Clip.Id;
+        if (director.Desk is { Beat: Core.DeskBeat.Type, Time: > 1 } && animation.Furniture?.Root.Visible == true)
+            return "work_brief";
+        if (dailyStep == mock.Required.Length && !ai.Speaking && !animation.Props.Visible &&
+            animation.Furniture?.Root.Visible != true) return "done";
+        return "waiting";
     }
 
     void StartAiProbe()

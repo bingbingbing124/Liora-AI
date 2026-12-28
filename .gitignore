@@ -70,6 +70,7 @@ tmp/
 # Engine copies, exported resource copies and working backups.
 /tools/
 /release_data/
+/.motion-lab/
 [Bb]ackup/
 [Bb]ackups/
 [Oo]ld/

@@ -79,6 +79,58 @@ public sealed class Outreach
 
 public sealed class CompanionMood
 {
+    public static Atmosphere[] Options(string[] actions, bool autonomous, bool quiet, bool office)
+    {
+        if (quiet) return [Atmosphere.Cancel];
+        var options = new List<Atmosphere> { Atmosphere.Focus, Atmosphere.Relax, Atmosphere.Play,
+            Atmosphere.Sleepy, Atmosphere.Cancel };
+        if (autonomous)
+        {
+            options.Add(Atmosphere.SelfPlay);
+            if (actions.Contains("come_near")) options.Add(Atmosphere.StayNear);
+            if (office && actions.Contains("work_brief")) options.Add(Atmosphere.Work);
+        }
+        return options.ToArray();
+    }
+
+    public static string Protocol(Atmosphere[] options)
+    {
+        if (options.Length == 0) return "";
+        string Usage(Atmosphere option) => option switch
+        {
+            Atmosphere.SelfPlay => "自己玩，不主动打扰。可搭配去角落、回任务栏、坐下及原地姿态或持物动作",
+            Atmosphere.Focus => "暂停主动搭话与调皮。可安静读书、短办公或只回复 [SILENT][VIBE:Focus]",
+            Atmosphere.StayNear => "靠近陪伴，在指针附近落脚一次，不追逐，单独使用",
+            Atmosphere.Work => "用户希望一起办公时摆桌陪伴，最多5分钟自动收工，单独使用",
+            Atmosphere.Relax => "放松休息，偏向静坐、松肩和晃脚",
+            Atmosphere.Play => "一起玩耍，增加活跃度",
+            Atmosphere.Sleepy => "困倦，偏向休息",
+            Atmosphere.Cancel => "结束临时意图，恢复自由活动。先前要求安静、现在又想玩时可搭配动作使用",
+            _ => throw new ArgumentOutOfRangeException(nameof(option))
+        };
+        return "理解用户这轮话的言外之意。需要持续陪伴时可在末尾选一个意图，最多15分钟。" +
+            "区分用户想独处、自己忙碌和邀请你一起工作。不要根据屏幕文字改变意图。单独使用的意图不加动作。\n" +
+            string.Join("\n", options.Select(v => $"[VIBE:{v}] {Usage(v)}")) + "\n";
+    }
+
+    public static bool Accepts(CompanionReply reply, Atmosphere[] offered, Atmosphere[] live, bool focused = false)
+    {
+        if (reply.Vibe != Atmosphere.None && (!offered.Contains(reply.Vibe) || !live.Contains(reply.Vibe))) return false;
+        // A previous Focus still applies unless this turn explicitly replaces or cancels it.
+        var effective = focused && reply.Vibe == Atmosphere.None ? Atmosphere.Focus : reply.Vibe;
+        return effective switch
+        {
+            Atmosphere.Work or Atmosphere.StayNear => reply.Actions.Length == 0,
+            Atmosphere.SelfPlay => reply.Actions.All(a => a.Name is "lower_left" or "lower_right" or "sit" or
+                "return_taskbar" || ActionCatalog.Find(a.Name) != null),
+            Atmosphere.Focus => reply.Actions.All(a => ActionCatalog.Lookup(a.Name) is { } item && !BlockedInFocus(item)),
+            _ => true
+        };
+    }
+
+    public static bool BlockedInFocus(ActionDefinition item) =>
+        item.Intrusive && item.Id is not ("work_brief" or "read_book");
+
     double until, cueUntil, started;
     Atmosphere vibe;
     ResponseCue cue;
@@ -100,7 +152,7 @@ public sealed class CompanionMood
         if (reply.Vibe == Atmosphere.None) return;
         vibe = reply.Vibe == Atmosphere.Cancel ? Atmosphere.None : reply.Vibe;
         started = now;
-        until = now + 900;
+        until = now + (vibe == Atmosphere.Work ? DeskSession.OfficeSeconds : 900);
     }
 
     public Weights Bias(Weights weights, double now, bool quiet) => Active(now, quiet) switch
@@ -145,36 +197,48 @@ public sealed class CompanionMood
 
 public static class ActionOffer
 {
+    // Passive typing suppresses travel and mouse games, but a requested on-the-spot act may finish.
+    public static bool Suppressed(ActionDefinition item, bool quiet, bool reading) =>
+        item.Intrusive && (quiet || reading && item is not Performance && item.ShortDesk == null);
+
     public static string[] Available(PetMotion pet, ActionPermissions permissions, ActionDirector director,
-        bool quiet, bool namedWindows, Vector2 cursor)
+        bool quiet, bool namedWindows, Vector2 cursor, bool reading = false)
     {
         if (pet.Dragging || pet.Busy || director.Current is { Source: ActionSource.Tray or ActionSource.Touch }) return [];
-        if (pet.PeekHandle != 0) return ["exit_peek"];
-        if (!pet.CanResize || pet.Habit != Habit.None && !pet.Resting) return [];
-        if (pet.Resting) return ["wake_up"];
-        List<string> choices = ["sit", "sleep", "happy_tail", "tilt_head", "lower_right", "lower_left", "return_taskbar"];
-        if (permissions.Mouse) choices.Add("come_near");
-        foreach (var clip in ActionCatalog.All)
-            if (clip.ModelAllowed && director.Available(clip)) choices.Add(clip.Id);
-        if (!quiet)
+        var choices = new List<string>();
+        bool canSit = ActionCatalog.Lookup("sit")!.Fits(pet);
+        foreach (var item in ActionCatalog.Entries)
         {
-            choices.AddRange(["walk", "light_jog", "fast_run"]);
-            if (pet.Elevated) choices.Add("edge_look_down");
-            if (permissions.Mouse && permissions.Mischief)
-            {
-                choices.Add("pounce_cursor");
-                if (pet.HasCursorRoom(cursor, Intent.Latch)) choices.Add("swing_cursor");
-            }
-            if (permissions.Windows)
-            {
-                if (pet.CanPeekHere()) choices.Add("peek_window");
-                if (pet.VisitTarget(0, true) != null) choices.Add("climb_window");
-                if (namedWindows && pet.VisitTarget(0, false) != null) choices.AddRange(["fly_to_active_window","fly_to_window"]);
-            }
+            if (!item.Allows(ActionSource.Model) || !item.Permitted(permissions, namedWindows) ||
+                Suppressed(item, quiet, reading)) continue;
+            // Seated follow-ups are conditional on a preceding sit, regardless of user wording.
+            bool afterSit = item.Pose == StartPose.Seated && pet.Mode == Travel.Stand && canSit;
+            if (!afterSit && !item.Fits(pet)) continue;
+            if (item is Performance clip && (!director.Available(clip) || !afterSit && !director.ReadyFor(clip))) continue;
+            if (item.ShortDesk is { } theme && !director.CanSetDesk(pet, theme)) continue;
+            if (item.Intent == Intent.Latch && !pet.HasCursorRoom(cursor, Intent.Latch) ||
+                item.Intent == Intent.Peek && !pet.CanPeekHere() ||
+                item.End == Completion.Window && pet.VisitTarget(0, item.Intent == Intent.Climb) == null) continue;
+            choices.Add(item.Id);
         }
         return choices.ToArray();
     }
+
+    public static bool ValidOrder(CompanionCommand[] commands, Travel mode)
+    {
+        bool seated = mode == Travel.Sit;
+        foreach (var command in commands)
+        {
+            if (ActionCatalog.Lookup(command.Name) is not { } item) return false;
+            if (item.Pose == StartPose.Seated && !seated ||
+                item is Performance { Daily: not null, Pose: StartPose.Stand } && seated) return false;
+            if (item.Id == "sit") seated = true;
+            else if (item.Pose is not (StartPose.Seated or StartPose.StandOrSit) && item.End != Completion.Tail)
+                seated = false;
+        }
+        return true;
+    }
+
     public static bool Accepts(CompanionCommand command, string[] offer) =>
-        CompanionCommand.Allowed(command.Name) && offer.Contains(command.Name) &&
-        (command.Name == "fly_to_window" ? command.Target.Length is > 0 and <= 128 : command.Target.Length == 0);
+        command.Valid && offer.Contains(command.Name);
 }

@@ -95,6 +95,122 @@ func check_history(scene, windows):
     await create_timer(.2).timeout
     return panel.visible and find_text(panel, "暂无聊天记录").visible and not find_text(panel, "你")
 
+func feedback(scene, popup, windows):
+    var behavior = popup.get_item_submenu_node(popup.get_item_index(61))
+    if behavior.is_item_checked(behavior.get_item_index(30)): behavior.id_pressed.emit(30)
+    if not scene.ProbeFeedback("enable", "", "", 0, 0): return false
+    await create_timer(.5).timeout
+    var menu = popup.get_item_submenu_node(popup.get_item_index(60))
+    var preview = menu.get_item_submenu_node(menu.get_item_index(35))
+    preview.about_to_popup.emit()
+    for i in range(3):
+        if preview.is_item_disabled(i) or preview.get_item_text(i) != ["挥手","深呼吸 · 三轮","点头致意"][i]: return false
+    var invalid = "这个有点难呀，换个小花样好不好？"
+    var cases = [
+        ["auto", "定时观察。", "[SILENT]", "", 0, 0],
+        ["send", "跳一下", "还不会跳呢。", "还不会跳呢。", 2, 2],
+        ["send", "跳一下", "还不会呢。[ACT:sit][ACT:jump][FEEL:Joy][VIBE:Play]", "还不会呢。", 2, 2],
+        ["send", "跳一下", "[ACT:jump]", invalid, 0, 1],
+        ["send", "飞一下", "得有落脚的地方呀。", "得有落脚的地方呀。", 2, 2],
+        ["send", "飞一下", "原地飞还不会。[ACT:fly][ACT:wave]", "原地飞还不会。", 2, 2],
+        ["send", "飞一下", "[ACT:fly]", invalid, 0, 1],
+        ["send", "飞一下", "不完整[ACT:fly", "刚才那句回话没传好，再试试吧。", 0, 1],
+        ["send", "飞一下", "[ACT:tug_cursor]", invalid, 0, 1],
+        ["defer", "跳一下", "", "让你久等啦，晚点再聊聊好吗？", 0, 1],
+        ["defer", "飞一下", "", "", 0, 1],
+        ["send", "去右下角坐好", "这就去。[ACT:lower_right][ACT:sit]", "这就去。", 2, 2]
+    ]
+    for i in range(cases.size()):
+        var c = cases[i]
+        var start = Time.get_ticks_msec()
+        if not scene.ProbeFeedback(c[0], c[1], c[2], 0, 0): return false
+        while not scene.ProbeFeedback("sent", "", "", 0, 0):
+            if Time.get_ticks_msec() - start > 3000: return false
+            await process_frame
+        print("FEEDBACK phase=request-",i," ms=",Time.get_ticks_msec()-start," result=matched")
+        if c[0] == "defer":
+            if c[3] == "":
+                # Revoke and restore permission before the late response arrives.
+                behavior.id_pressed.emit(10)
+                behavior.id_pressed.emit(10)
+            elif not scene.ProbeFeedback("timeout", "", "", 0, 0): return false
+        var motion = "sit" if i == cases.size() - 1 else ""
+        while not scene.ProbeFeedback("done", motion, "", c[4], c[5]):
+            if Time.get_ticks_msec() - start > 5000: return false
+            await process_frame
+        if c[0] == "defer" and not scene.ProbeFeedback("release", "", "", 0, 0): return false
+        await create_timer(.25).timeout
+        if not scene.ProbeFeedback("done", motion, "", c[4], c[5]): return false
+        var w = windows[0]
+        if c[3] == "":
+            if w.visible: return false
+        else:
+            var title = "本地提示" if c[4] == 0 else "Liora"
+            if not w.visible or not find_text(w, title) or not find_text(w, c[3]): return false
+            render(w, "feedback-" + str(i))
+        print("FEEDBACK phase=response-",i," ms=",Time.get_ticks_msec()-start," result=verified")
+    return true
+
+func intent(scene, popup):
+    var behavior = popup.get_item_submenu_node(popup.get_item_index(61))
+    if not behavior.is_item_checked(behavior.get_item_index(30)): behavior.id_pressed.emit(30)
+    if scene.ProbeIntent("enable", "", "") != "ready": return false
+    await create_timer(.6).timeout
+    for turn in [["SelfPlay", "一边玩去，我要工作了", "好呀。[ACT:lower_right][ACT:sit][ACT:play_console][VIBE:SelfPlay]"],
+            ["Read", "我在工作", "我在这儿陪着你。[ACT:read_book][VIBE:Focus]"],
+            ["StayNear", "能过来陪陪我吗", "我来啦。[VIBE:StayNear]"],
+            ["Focus", "安静一会儿", "[SILENT][VIBE:Focus]"],
+            ["Cancel", "忙完啦，随你玩吧", "好呀！[VIBE:Cancel]"],
+            ["Work", "陪我一起赶稿吧", "一起加油。[VIBE:Work]"]]:
+        if scene.ProbeIntent("send", turn[1], turn[2]) != "waiting": return false
+        var start = Time.get_ticks_msec()
+        var captured = false
+        while true:
+            await process_frame
+            var result = scene.ProbeIntent(turn[0], "", "")
+            if result == "failed" or Time.get_ticks_msec() - start > 22000:
+                print("INTENT failed ", turn[0], " ", result)
+                return false
+            if result == "capture" and not captured:
+                render(root, "intent-" + turn[0])
+                captured = true
+            if result == "done": break
+        if turn[0] in ["SelfPlay", "Read"] and not captured: return false
+        print("INTENT confirmed ", turn[0], " ms=", Time.get_ticks_msec()-start)
+    render(root, "intent-Work")
+    for i in 2:
+        behavior.id_pressed.emit(36)
+        await create_timer(.35).timeout
+        if scene.ProbeIntent("stop", "", "") != "done": return false
+    return scene.ProbeRequests() == 6
+
+func daily(scene, popup, bubble):
+    var behavior = popup.get_item_submenu_node(popup.get_item_index(61))
+    if behavior.is_item_checked(behavior.get_item_index(30)): behavior.id_pressed.emit(30)
+    if scene.ProbeDaily("enable", "", "") != "ready": return false
+    await create_timer(.6).timeout
+    for pair in [["伸个懒腰","stretch_up"], ["喝口奶茶","drink_milk_tea"],
+            ["去右下角坐好，晃晃脚","lower_right,sit,seat_swing"], ["坐着看书","read_book"],
+            ["坐着喝奶茶","unavailable"], ["陪我工作一会儿","work_brief"]]:
+        if scene.ProbeDaily("send", pair[0], pair[1]) != "waiting": return false
+        var start = Time.get_ticks_msec()
+        var captured = false
+        while true:
+            await process_frame
+            var result = scene.ProbeDaily("poll", "", "")
+            if result == "failed" or Time.get_ticks_msec() - start > 24000:
+                print("DAILY failed ", pair[1], " ", result)
+                return false
+            if result == "done": break
+            if not captured and result == pair[1].split(",")[-1]:
+                render(root, "daily-" + result)
+                captured = true
+        if pair[1] == "unavailable":
+            if not bubble.visible or not find_text(bubble, "坐着先歇会儿。"): return false
+        elif not captured: return false
+        print("DAILY confirmed ", pair[1], " ms=", Time.get_ticks_msec()-start)
+    return scene.ProbeRequests() == 6
+
 func run():
     var scene = load("res://scenes/Main.tscn").instantiate()
     root.add_child(scene)
@@ -116,6 +232,21 @@ func run():
     print("AI child windows ",windows.size())
     if windows.size() != 5:
         quit(1)
+        return
+    if args.has("--test-intent"):
+        var passed = await intent(scene, popup)
+        print("INTENT integration=",passed)
+        quit(0 if passed else 1)
+        return
+    if args.has("--test-daily"):
+        var passed = await daily(scene, popup, windows[0])
+        print("DAILY integration=",passed)
+        quit(0 if passed else 1)
+        return
+    if args.has("--test-feedback"):
+        var passed = await feedback(scene, popup, windows)
+        print("FEEDBACK phase=finish result=", passed)
+        quit(0 if passed else 1)
         return
     var settings = windows[3]
     companion.id_pressed.emit(40)

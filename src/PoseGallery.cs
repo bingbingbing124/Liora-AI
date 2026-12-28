@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using DesktopPet.Behavior;
 using DesktopPet.Core;
 using Godot;
@@ -11,7 +12,72 @@ namespace DesktopPet;
 // Synthetic input only. Never touches user saves or the OS cursor.
 public partial class Main
 {
-    bool galleryProbe;
+    bool galleryProbe, dailyGallery, baselineGallery;
+    int dailyView;
+    Core.Performance[] DailyClips = [];
+    int Slot = 360;
+    const int Lead = 66;
+    void DriveDaily()
+    {
+        if (frame == 0)
+        {
+            body.RestorePosition(new("", dpi, 865f / 1920, 340f / 1040));
+            bool props = OS.GetCmdlineUserArgs().Contains("--daily-start-4a");
+            Slot = props ? 480 : 360;
+            DailyClips = ActionCatalog.Clips.Where(c => c.Daily != null && (c.Prop != null) == props).ToArray();
+        }
+        int index = frame / Slot, tick = frame % Slot;
+        var item = DailyClips[index];
+        if (!body.Grounded || body.AnchorHandle != 8) throw new InvalidOperationException("Lost preview ledge");
+        if (tick == 0) body.Choose(item.Pose is StartPose.Seated or StartPose.StandOrSit ? Travel.Sit : Travel.Stand);
+        if (tick == Lead)
+        {
+            GD.Print($"DAILY {frame} {item.Id} {item.Parts} {item.Daily!.Seconds:F2}s baseline={baselineGallery}");
+            bool ready = animation.ReadyFor(item), fits = item.Fits(body), available = director.Available(item);
+            bool started = ready && fits && available && (baselineGallery || director.Start(item.Id, ActionSource.Gallery, frame / 60d, body));
+            if (!started)
+                throw new InvalidOperationException($"Daily preview unavailable: {item.Id}, ready={ready}, fits={fits}, available={available}, mode={body.Mode}, habit={body.Habit}, grounded={body.Grounded}, busy={body.Busy}, draggable={body.Dragging}");
+        }
+        // A fixed cadence for comparison only. No selection or requests in live idle.
+        dailyView = baselineGallery ? 0 : (tick % 12) switch { 3 => 1, 9 => 2, _ => 0 };
+        float angle = dailyView * Mathf.Pi / 2;
+        camera.Position = new Vector3(MathF.Sin(angle), 0, MathF.Cos(angle)) * 800;
+        camera.Rotation = new Vector3(0, angle, 0);
+        SetMeta("daily_frame", frame);
+        SetMeta("daily_view", dailyView);
+        SetMeta("daily_name", item.Id);
+        animation.Expression = new Behavior.Expression(default);
+    }
+
+    void CheckDaily()
+    {
+        if (director.Sample is { Clip.Prop: not null } held && animation.Props.Visible)
+        {
+            var e = animation.Props.Errors;
+            float t = held.Position / held.Clip.Daily!.Seconds;
+            if (t is > .15f and < .85f)
+            {
+                if (!e.IsFinite() || !animation.Props.ThumbErrors.IsFinite() ||
+                    Math.Max(e.X, Math.Max(e.Y, e.Z)) > 3 || animation.Props.ThumbErrors.Length() > 3)
+                    throw new InvalidOperationException($"Prop contact failed {held.Clip.Id} at {frame}");
+                if (t > .8f && animation.Props.Mask != (1 << held.Clip.Prop!.Portions) - 1)
+                    throw new InvalidOperationException($"Portion count failed {held.Clip.Id}");
+                GD.Print($"GRIP {held.Clip.Id} {frame} {e.X:F3} {e.Y:F3} {e.Z:F3} {animation.Props.Mask} {animation.Props.ThumbErrors.X:F3} {animation.Props.ThumbErrors.Y:F3}");
+            }
+        }
+        if (frame % Slot == Slot - 1 && animation.Props.Visible)
+            throw new InvalidOperationException("Prop still on stage");
+        if (!baselineGallery && frame % Slot == Slot - 1 &&
+            (director.Last is not { Result: ActionResult.Completed } last || last.Id != DailyClips[frame / Slot].Id))
+            throw new InvalidOperationException("Daily preview did not complete");
+        if (++frame == DailyClips.Length * Slot)
+        {
+            GD.Print($"DAILY passed {DailyClips.Length} clips, {frame / 60}s");
+            ready = false;
+            SetMeta("gallery_done", true);
+            if (headless) GetTree().Quit();
+        }
+    }
     // Locomotion runs on the taskbar; rest poses sit on window 8's top edge.
     internal static readonly (string Name, int[] Frames)[] GalleryShots =
     [

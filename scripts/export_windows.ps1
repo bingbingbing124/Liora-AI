@@ -82,7 +82,7 @@ try {
     $notices = Join-Path $temp 'THIRD_PARTY_NOTICES.txt'
     Invoke-LioraBuildStep $godot ('--script scripts/notice.gd -- "' + $notices + '"') 'notices.log' $root
     $dotnetRoot = Split-Path -Parent (Get-Command dotnet.exe).Source
-    foreach ($notice in @("$dotnetRoot\LICENSE.txt", "$dotnetRoot\ThirdPartyNotices.txt", 'assets\reference_motions\Quaternius-LICENSE.txt')) {
+    foreach ($notice in @("$dotnetRoot\LICENSE.txt", "$dotnetRoot\ThirdPartyNotices.txt", 'assets\reference_motions\Quaternius-LICENSE.txt', 'assets\props\Kenney-LICENSE.txt')) {
         if (Test-Path -LiteralPath $notice) {
             [IO.File]::AppendAllText($notices, [Environment]::NewLine + [IO.File]::ReadAllText((Resolve-Path -LiteralPath $notice).Path), $utf8)
         }

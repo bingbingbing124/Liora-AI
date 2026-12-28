@@ -85,6 +85,7 @@ internal sealed partial class LimbIkController
     // Ladylike seat on the lip: knees together, the right leg crossed over the
     // left with its shin hanging diagonally in front and the toe pointed.
     // Positive world Z points toward the viewer; +X is her left while seated.
+    public float SeatSwing { get; set; }
     void SitOnEdge(float w, PetMotion body)
     {
         if (body.Habit == Habit.DuckSit) { DuckLegs(w); return; }
@@ -96,6 +97,15 @@ internal sealed partial class LimbIkController
             var thigh = top ? new Vector3(-.26f * s, .20f, 1) : new Vector3(-.06f * s, -.036f, 1);
             var shin = top ? new Vector3(.10f * s, -1, .30f) : new Vector3(-.022f * s, -1, .084f);
             var toe = top ? new Vector3(.04f * s, -.75f, .65f) : new Vector3(0, -.84f, .55f);
+            if (top && SeatSwing > 0)
+            {
+                float beat = MathF.Tau * 2.4f * SeatSwing;
+                float arc = DailyMotion.Pulse(SeatSwing, 0, .21f, .64f, 1);
+                // Keep the upper boot in front of the supporting shin.
+                shin.X += arc * .16f * MathF.Sin(beat - .22f);
+                shin.Z += arc * (.18f + .26f * MathF.Sin(beat));
+                toe.Z += arc * (.08f + .22f * MathF.Sin(beat - .55f));
+            }
             pose.PointAt(leg.A, leg.B, LocalAxis(thigh), w);
             pose.PointAt(leg.B, leg.End, LocalAxis(shin), w);
             if (leg.Tip >= 0) pose.PointAt(leg.End, leg.Tip, LocalAxis(toe), w);

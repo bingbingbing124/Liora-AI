@@ -11,6 +11,7 @@ public sealed partial class CharacterAnimator
 {
     readonly Skeleton3D skeleton;
     readonly Node3D model;
+    readonly DailyProps dailyProps;
     readonly float yaw;
     float turn, stride, sprint, flapWeight, rousing;
     bool asleep;
@@ -49,14 +50,48 @@ public sealed partial class CharacterAnimator
     Vector2 eyes, head, lastCursor;
     public BaseState State => states.Base;
     public OverrideState Physics => states.Physics;
-    public PoseSample? PerformancePose { get; set; }
+    PoseSample? performance;
+    public PoseSample? PerformancePose
+    {
+        get => performance;
+        set
+        {
+            if (value?.Run != performance?.Run) dailyProps.Clear();
+            performance = value;
+        }
+    }
+    internal DailyProps Props => dailyProps;
     public Behavior.Expression? Expression { get; set; }
+    internal Vector2 HeadAim => head;
+    internal LookChannels FreeLook => desk?.Beat switch
+    {
+        DeskBeat.Type or DeskBeat.Mouse or DeskBeat.Loosen => LookChannels.EyesAndHead,
+        DeskBeat.Chin => LookChannels.Eyes,
+        null => PerformancePose switch
+        {
+            null or { Clip.Daily.FreeLook: true } => LookChannels.EyesAndHead,
+            { Clip.Id: "listen_in" or "seat_ease" } => LookChannels.Eyes,
+            _ => LookChannels.None
+        },
+        _ => LookChannels.None
+    };
+    internal void ResetLook()
+    {
+        head = eyes = lastCursor = default;
+        attention = cooldown = 0;
+    }
     float delight, wary, expect, sleepy, alert;
     internal float ExpressionWeight => delight + wary + MathF.Abs(expect) + sleepy + alert;
     internal float NativeSmile { get; private set; }
     internal float FaceValue(string role) => face != null && morphs.TryGetValue(role, out int index)
         ? face.GetBlendShapeValue(index) : 0;
-    public float ClipLength(Core.Performance item) => graph.Performances.Length(item);
+    public bool ReadyFor(Core.Performance item) => item.Pose switch
+    {
+        StartPose.Seated => seatedWeight >= 1,
+        StartPose.StandOrSit => frameBody?.Mode != Travel.Sit || seatedWeight >= 1,
+        _ => true
+    };
+    public float ClipLength(Core.Performance item) => item.Prop != null && !dailyProps.Available(item.Prop) ? 0 : graph.Performances.Length(item);
     public bool Active => PerformancePose != null || states.Base is BaseState.Wave or BaseState.Hello or BaseState.Listen || states.Life == LifeState.Happy;
     public string Playing => graph.Playing;
     public string WalkClip => graph.WalkClip;
@@ -96,6 +131,7 @@ public sealed partial class CharacterAnimator
         graph = new(model, profile, rig, joints, yaw);
         pose = new(rig, model.GetParent<Node3D>(), joints, height, yaw);
         ik = new(rig, pose, joints, profile, model.GetParent<Node3D>(), meshFloor, samples);
+        dailyProps = new(rig, headId, profile, height, ik);
         support = new(rig, joints, profile.Cloth?.PelvisRadius ?? .06f);
         secondary = new(rig, profile, joints, height, seed);
         rig.ModifierCallbackModeProcess = Skeleton3D.ModifierCallbackModeProcessEnum.Manual;
@@ -121,12 +157,12 @@ public sealed partial class CharacterAnimator
         time += dt;
         attention -= dt;
         cooldown -= dt;
-        if (Expression == null && cursor.DistanceSquaredTo(lastCursor) > 4 && cooldown <= 0 && cursorFromHead.Length() < 700)
+        if (Expression == null && dt > 0 && cursor.DistanceSquaredTo(lastCursor) > 4 && cooldown <= 0 && cursorFromHead.Length() < 700)
         {
             attention = 1.2f + random.NextSingle() * 2.4f;
             cooldown = attention + .8f + random.NextSingle() * 2;
         }
-        lastCursor = cursor;
+        if (Expression == null) lastCursor = cursor;
         states.Tick(dt, body, attention > 0 || Expression is { Attention: not AttentionKind.None });
         frameBody = body;
         if (states.Base == BaseState.LightJog) stride = RunStride.Advance(stride, body.TravelDistance, 2 * body.HalfHeight);
@@ -145,6 +181,7 @@ public sealed partial class CharacterAnimator
         bool supported = Seated(body) && body.Grounded && !body.Dragging && body.Recovery <= 0;
         seatedWeight = supported ? MathF.Min(1, seatedWeight + dt / .24f) : 0;
         float seat = supported ? body.HalfHeight * float.Lerp(.68f, .62f, body.Curl) : 0;
+        if (desk != null && supported) seat -= DeskSession.Seat * body.HalfHeight / 135;
         SeatOffset = body.ImpactSpeed > 0 ? 0 : Mathf.Lerp(SeatOffset, seat, Ease(12));
         float facing = body.Climbing ? 1.44f : body.GrabbingPointer ? 1.06f : striding ? 1.05f + .18f * motion.Trot : 0;
         float direction = flying || body.Flapping ? .54f * MathF.Tanh(body.Velocity.X / 520) : facing * body.Facing;
@@ -158,9 +195,10 @@ public sealed partial class CharacterAnimator
         // The supplied asset has signed gaze shapes rather than eyeball bones.
         var target = attention > 0 || body.Peeking ? (cursorFromHead / 230).LimitLength() * states.AimWeight : Vector2.Zero;
         // Work only on free idle channels, before IK and secondary dynamics.
-        if (Expression is { } cue && PerformancePose == null && states.Physics == OverrideState.None &&
+        bool idle = states.Physics == OverrideState.None &&
             states.Base is BaseState.Idle or BaseState.Breathe or BaseState.SitRest &&
-            body.Habit == Habit.None && !body.Moving && !body.Busy && !body.Surprised)
+            body.Habit == Habit.None && !body.Moving && !body.Busy && !body.Surprised;
+        if (idle && Expression is { } cue && FreeLook == LookChannels.EyesAndHead && desk == null)
         {
             var feeling = cue.Feeling;
             float blend = Ease(6);
@@ -188,10 +226,75 @@ public sealed partial class CharacterAnimator
         }
         if (body.Habit == Habit.Tilt) target = (cursorFromHead / 86).LimitLength();
         if (body.Habit is Habit.Sleep or Habit.Nod or Habit.Stretch || body.Busy || body.Glance > 0) target = default;
-        head = head.Lerp(target, Ease(4));
-        eyes = eyes.Lerp((target - head * .38f).LimitLength(), Ease(15));
+        if (PerformancePose is { Clip.Prop: { } prop } held)
+        {
+            float t = held.Position / held.Clip.Daily!.Seconds;
+            float w = DailyMotion.Pulse(t, 0, .15f, .82f, 1);
+            float bite = Math.Max(prop.Lift(t, 1), prop.Lift(t, 2));
+            float scan = MathF.Sin(t * 16);
+            target = w * (prop.Id switch
+            {
+                "phone" or "console" => new Vector2(.1f * scan, .94f),
+                "book" when held.Clip.Id == "book_peek" => new Vector2(-.6f, .1f),
+                "book" => new Vector2(.42f * scan, .86f),
+                "mirror" => new Vector2(-.72f + .23f * scan, .13f),
+                "coins" => new Vector2(.6f * scan, .94f),
+                "gem" => new Vector2(.52f, .72f - .67f * DailyMotion.Pulse(t, .3f, .44f, .47f, .61f)),
+                "biscuit" when t < .38f => new Vector2(.92f * scan, -.1f),
+                "donut" => new Vector2(0, .12f),
+                _ => new Vector2(0, .65f - .45f * bite)
+            });
+            if (Expression is not { Speaking: true })
+            {
+                float chew = dailyProps.Mask != 0 && prop.Id != "tea" && t < .78f
+                    ? .25f * MathF.Max(0, MathF.Sin(t * 87)) * (1 - bite) : 0;
+                Shape("jaw", w * (bite * (prop.Id == "tea" ? .23f : .79f) + chew));
+                Shape("smile", DailyMotion.Pulse(t, .63f, .72f, .81f, .92f) * .82f);
+            }
+        }
+        if (desk is { } work)
+        {
+            if (PerformancePose?.Clip.Prop == null)
+                target = work.Work * (work.Beat switch
+                {
+                    DeskBeat.Think => new Vector2(-.24f, -.48f),
+                    DeskBeat.Write or DeskBeat.Draw => new Vector2(.06f, .94f),
+                    DeskBeat.Nap => new Vector2(0, .65f),
+                    _ => new Vector2(-.44f + .1f * MathF.Sin(time * 2), .29f)
+                });
+            if (work.Caught)
+            {
+                target = target.Lerp(new(-.45f, -.1f), work.PhoneHide);
+                Shape("surprise", MathF.Sin(Mathf.Pi * work.PhoneHide));
+            }
+        }
+        if (idle && Expression is { Tracking: true } gaze && FreeLook != LookChannels.None)
+        {
+            var lookDirection = new Vector2(gaze.Look.X, gaze.Look.Y);
+            // The office camera sees the character from the side. Bias toward the viewer.
+            if (desk != null) lookDirection.X = .46f + .54f * lookDirection.X;
+            float near = gaze.Proximity;
+            var aim = FreeLook == LookChannels.Eyes ? target : lookDirection * (1.22f + .35f * near);
+            // The eyes lead. Cap the vector step even on a full reversal at low frame rates.
+            var eyeAim = (lookDirection - head * .29f).LimitLength(.86f);
+            eyes += ((eyeAim - eyes) * Ease(22 + 12 * near)).LimitLength(16 * dt);
+            head += ((aim - head) * Ease(6 + 4 * near)).LimitLength((4.6f + 2.6f * near) * dt);
+        }
+        else
+        {
+            head = head.Lerp(target, Ease(4));
+            eyes = eyes.Lerp((target - head * .38f).LimitLength(), Ease(15));
+        }
         float blink = MathF.Max(0, 1 - MathF.Abs(time - nextBlink) / (.095f + .075f * sleepy));
         if (time > nextBlink + .10f) nextBlink = time + 2.1f + random.NextSingle() * 3.8f;
+        if (PerformancePose is { Clip.Daily: { } detail } current)
+        {
+            float phase = current.Position / detail.Seconds;
+            if (current.Clip.Id == "blink_tilt")
+                blink = MathF.Max(blink, DailyMotion.Pulse(phase, .07f, .122f, .138f, .196f) * current.Weight);
+            if (current.Clip.Id == "bashful" && Expression is not { Speaking: true })
+                Shape("shy", .72f * current.Weight * DailyMotion.Pulse(phase, .05f, .38f, .58f, .98f));
+        }
         if (body.Habit == Habit.Tilt) blink = MathF.Max(blink, 1 - MathF.Abs(body.HabitTime - 1.45f) / .11f);
         blink = MathF.Max(blink, MathF.Max(body.Nod, body.Curl));
         if (rousing > 0)
@@ -210,6 +313,7 @@ public sealed partial class CharacterAnimator
         }
         if (flail > 0) Shape("surprise", .55f * flail * (1 - headHold));
         if (headHold > 0) Shape("shy", .75f * headHold);
+        if (desk != null) blink = Math.Max(blink, desk.Rest);
         Shape("BlinkL", blink); Shape("BlinkR", blink);
         Shape("GazeXL", eyes.X, true); Shape("GazeXR", eyes.X, true);
         Shape("GazeYL", -eyes.Y, true); Shape("GazeYR", -eyes.Y, true);
@@ -242,11 +346,17 @@ public sealed partial class CharacterAnimator
         Relax(body, breath, dt);
         Stroll(body, dt);
         LadySeat(body);
+        if (desk != null) DeskTorso(desk);
         HangModesty(body);
         Kitten(body, dt);
         Reel(body);
         if (PerformancePose is { } sample && !body.Dragging && body.Grounded)
+        {
             graph.Performances.Apply(skeleton, sample);
+            if (sample.Clip.Daily is { } detail) DailyPose(sample, detail);
+        }
+        ik.SeatSwing = PerformancePose is { Clip.Id: "seat_swing", Clip.Daily: { } swing } foot
+            ? foot.Position / swing.Seconds : 0;
         ik.Clock = time;
         if (body.Curl > 0)
         {
@@ -275,9 +385,20 @@ public sealed partial class CharacterAnimator
         pose.End(dt, body, SeatOffset);
         float seated = MotionDynamics.Smooth(seatedWeight);
         ik.Apply(body, desktopOrigin, SeatOffset, seated);
-        support.Align(pose, -body.Lip - desktopOrigin.Y, 2 * body.HalfHeight, body.Curl, seated);
-        secondary.Solve(dt, desktopOrigin, body, motion.Trot, Seated(body), SeatOffset, sprint, turn, delight, wary);
+        pose.BlendRelease(body);
+        float floor = -body.Lip - desktopOrigin.Y;
+        float unit = body.HalfHeight / 135;
+        var deskFrame = new Transform3D(Basis.Identity.Scaled(Vector3.One * unit), new(0, floor, 0));
+        support.Align(pose, floor + (desk == null ? 0 : DeskSession.Seat * unit), 2 * body.HalfHeight, body.Curl, seated);
+        if (desk != null) DeskFootError = ik.DeskFeet(deskFrame, seated);
+        secondary.Solve(dt, desktopOrigin, body, motion.Trot, Seated(body), SeatOffset, sprint, turn, delight, wary, desk?.Blend ?? 0);
         ik.ReachTail(body, seated);
+        if (desk != null) DeskHands(desk, deskFrame);
+        if (PerformancePose is { Clip.Prop: not null } held && body.Grounded && !body.Dragging)
+            dailyProps.Apply(held, ik, Expression is { Speaking: true }, dt, desk, deskFrame);
+        else dailyProps.Clear();
+        if (desk is { Theme: DeskTheme.Office } session && session.Beat != DeskBeat.Tea)
+            dailyProps.ParkTea(deskFrame, session.Work);
         ik.Capture(body);
         Head = headId < 0 ? skeleton.GlobalPosition : skeleton.ToGlobal(skeleton.GetBoneGlobalPose(headId).Origin);
     }

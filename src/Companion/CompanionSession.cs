@@ -31,7 +31,8 @@ internal sealed partial class CompanionSession : IDisposable
     internal CompanionProfile Profile => profile;
     internal bool Speaking => chat.Revealing;
     internal bool UserBusy => chat.Editing || PanelOpen || userTurn && request != null || asking != null;
-    internal bool Quiet { get; set; }
+    internal bool Reading { get; set; }
+    bool Quiet => tray.Quiet || input.Blocked || Reading;
     bool automaticActions;
     Interaction? recent;
     double recentAt;
@@ -70,19 +71,23 @@ internal sealed partial class CompanionSession : IDisposable
     internal int ProbeHistory => memory.Snapshot(50).Length;
     internal bool ProbeWaiting => request != null;
     internal void ProbeTurn(string line) => Start(line, true);
+    internal void ProbeAutomatic() => Start("定时观察。");
+    internal void ProbeTimeout() => request?.Cancel();
     internal ChatOverlay ProbeOverlay => chat;
 #endif
-    double started, fallbackUntil, nextTrace, latency;
-    string errorKind = "无";
+    const double RequestSeconds = 90;
+    double started, fallbackUntil;
     ActionPermissions Permissions => new(tray.WindowsEnabled, tray.InteractionEnabled, tray.MischiefEnabled);
     bool Blocked => hidden || disposed || platform.Locked || input.Escape || input.Blocked;
-    bool Paused => Quiet || Focused || Blocked || input.Idle >= 600 || PanelOpen || chat.Editing ||
+    bool Paused => Quiet || Focused || Mood.Active(now) is Atmosphere.SelfPlay or Atmosphere.Work || Blocked || input.Idle >= 600 || PanelOpen || chat.Editing ||
         pet.Dragging || testPending;
     internal Behavior.Expression Pose(Behavior.Expression basis) =>
         Inspecting ? basis with { Look = new(.12f, .88f), Attention = AttentionKind.Hover, Sleepy = .18f } :
             Mood.Pose(basis, now, Quiet, Thinking || now < fallbackUntil);
-    internal string Diagnostics => $"vibe={Mood.Active(now, Quiet)} budget={outreach.Budget(now)} " +
-        $"cooldown={outreach.Remaining(now):F0} reason={(Paused ? "暂停" : outreach.Reason)} ms={latency:F0} error={errorKind}";
+    void TraceTurn(string phase, string result)
+    {
+        if (Trace) GD.Print($"COMPANION phase={phase} ms={(now - started) * 1000:F0} result={result}");
+    }
     public readonly CompanionActions Actions;
     public bool PanelOpen => panel.Open || desk?.Visible == true;
     public bool Running { get; private set; }
@@ -208,12 +213,12 @@ internal sealed partial class CompanionSession : IDisposable
     }
     static string Failure(Exception ex) => ex switch
     {
-        PictureUnavailableException => "当前服务或模型未接受图片。没有补发文字，请改用支持视觉的模型。",
-        PrivateContentException => "发现疑似敏感信息，已在本机拦截。请检查输入、人设及纸条。",
-        HttpRequestException { StatusCode: { } code } => $"服务返回 HTTP {(int)code}，请检查地址、密钥和模型。",
-        OperationCanceledException => "请求超时或桌面不可用，稍后再试。",
-        HttpRequestException => "无法连接模型服务，请检查网络和地址。",
-        _ => "没有收到有效回复，请检查模型及输出上限。"
+        PictureUnavailableException => "这张图没能送到，也没有单独补发文字。换个能看图的模型试试吧。",
+        PrivateContentException => "好像有私密信息，已在本机替你挡住。可以看看输入、人设和纸条。",
+        HttpRequestException { StatusCode: { } code } => $"服务暂时没能回应（HTTP {(int)code}），可以看看地址、密钥和模型设置。",
+        OperationCanceledException => "让你久等啦，这次没能收到回音，稍后再试试吧。",
+        HttpRequestException => "暂时没连上模型服务，可以看看网络和地址设置。",
+        _ => "刚才的回话没传好，可以看看模型和输出上限的设置。"
     };
     void Fetch(AiSettings s)
     {
@@ -281,12 +286,23 @@ internal sealed partial class CompanionSession : IDisposable
     void PermissionsChanged()
     {
         if (Permissions != lastPermissions) Manual();
+        if (tray.Quiet || !tray.Autonomous) EndLocalIntent();
         lastPermissions = Permissions;
         if (tray.Quiet && !userTurn) Manual();
     }
 
+    void EndLocalIntent()
+    {
+        if (Mood.Active(now) is not (Atmosphere.Work or Atmosphere.StayNear or Atmosphere.SelfPlay) &&
+            director.Current?.Id != "companion_office") return;
+        Mood.Clear();
+        if (director.Current?.Source == ActionSource.Autonomous) director.Interrupt("结束陪伴意图");
+        Actions.Cancel(pet);
+    }
+
     public void Manual()
     {
+        EndLocalIntent();
         CancelPolish();
         CancelQuestion();
         inspectUntil = 0;
@@ -326,7 +342,10 @@ internal sealed partial class CompanionSession : IDisposable
     }
 
     string[] Offer(bool automatic) => ActionOffer.Available(pet, Permissions, director,
-        Quiet || Focused || automatic, !automatic && settings.Titles, Cursor);
+        tray.Quiet || automatic, !automatic && settings.Titles, Cursor, Reading);
+
+    Atmosphere[] Vibes(string[] actions) => CompanionMood.Options(actions, tray.Autonomous, tray.Quiet,
+        director.CanAccompany(pet));
 
     void Start(string text, bool user = false, bool test = false, Offering? gift = null)
     {
@@ -362,32 +381,46 @@ internal sealed partial class CompanionSession : IDisposable
         }
         userTurn = !automatic;
         var ticket = turns.Begin(Permissions, automatic);
-        var source = request = new(TimeSpan.FromSeconds(90));
+        var source = request = new(TimeSpan.FromSeconds(RequestSeconds));
         var token = source.Token;
         ChatLine[] history = automatic || gift != null ? [] : memory.Snapshot(s.Capacity);
         var offered = gift == null ? Offer(automatic) :
-            Offer(true).Where(a => a is "wave" or "happy_tail" or "tilt_head" or "bow" or "breathe").ToArray();
+            Offer(true).Where(a => ActionCatalog.Lookup(a)?.Gift == true).ToArray();
+        Atmosphere[] vibes = user && gift == null ? Vibes(offered) : [];
         nint active = lastExternal;
         bool vision = s.Vision && !panel.Open;
         started = now;
         // Respect the same no-history boundary for offerings and recalled private facts.
         bool reviewable = gift == null && recalls.Length == 0;
         if (user && gift == null) chat.WaitForReply(SharingPolicy.Confidential(text, s.Key) ? "" : text, reviewable);
-        errorKind = "无";
+        TraceTurn("准备", "开始");
         if (test) Status("正在观察桌面…");
-        bool Current() => request == source && turns.Current(ticket, Permissions, Running,
-            Blocked || PanelOpen || pet.Dragging, Paused);
+        bool Current() => request == source && now >= started &&
+            turns.Current(ticket, Permissions, Running, Blocked || PanelOpen || pet.Dragging, Paused);
         void Failed(Exception ex)
         {
             if (!Current()) { if (request == source) Stop(); return; }
-            latency = (now - started) * 1000;
-            errorKind = ex is OperationCanceledException ? "超时" : ex is HttpRequestException ? "网络" :
-                ex is PrivateContentException ? "隐私拦截" : "格式";
+            if (token.IsCancellationRequested || now - started >= RequestSeconds) ex = new OperationCanceledException();
+            TraceTurn("接收", ex switch
+            {
+                OperationCanceledException => "超时", HttpRequestException => "网络",
+                PrivateContentException => "隐私拦截", _ => "格式"
+            });
             Status(Failure(ex));
             if (gift != null) chat.ShowNotice(Failure(ex), "投喂提示");
+            else if (user) chat.ShowNotice(ex switch
+            {
+                OperationCanceledException => "让你久等啦，晚点再聊聊好吗？",
+                HttpRequestException => "刚才没连上，过一会儿再聊吧。",
+                PrivateContentException => "好像有私密信息，先替你挡住啦。",
+                _ => "刚才那句回话没传好，再试试吧。"
+            }, "本地提示");
             if (!automatic) fallbackUntil = now + 1.3;
             Stop();
         }
+        // Surface a timeout even when the transport ignores cancellation. Stop invalidates the
+        // request before queued callbacks run, so replacement or revocation stays silent.
+        token.Register(() => pending.Enqueue(() => Failed(new OperationCanceledException())));
         _ = Task.Run(async () =>
         {
             byte[]? frame = null;
@@ -413,40 +446,52 @@ internal sealed partial class CompanionSession : IDisposable
                     if (frame != null) Array.Clear(frame);
                     frame = null;
                 }
-                if (seen.Active == 0) offered = offered.Where(n => n is not ("fly_to_active_window" or "fly_to_window")).ToArray();
-                seen = seen with { Offered = offered };
+                if (seen.Active == 0) offered = offered.Where(n => ActionCatalog.Lookup(n)?.Requires.HasFlag(Requirement.Titles) == false).ToArray();
+                seen = seen with { Offered = offered, Vibes = vibes };
                 // SSE is consumed off thread. Never publish a partial protocol to the UI.
                 var reply = await client.Complete(s, seen, history, text, frame, _ => { }, token, brief).ConfigureAwait(false);
-                if (gift != null) reply = new(reply.Text, reply.Actions);
+                if (gift != null) reply = reply with { Cue = ResponseCue.None, Vibe = Atmosphere.None };
                 token.ThrowIfCancellationRequested();
                 if (SharingPolicy.Confidential(reply.Text, s.Key)) throw new PrivateContentException();
                 bool image = frame != null && client.AcceptsImages(s);
                 pending.Enqueue(() =>
                 {
                     if (!Current()) { if (request == source) Stop(); return; }
-                    if (token.IsCancellationRequested) { Failed(new OperationCanceledException()); return; }
+                    if (token.IsCancellationRequested || now - started >= RequestSeconds) { Failed(new OperationCanceledException()); return; }
                     var available = Offer(automatic);
                     var denied = reply.Actions.FirstOrDefault(a => !ActionOffer.Accepts(a, offered) ||
-                        !ActionOffer.Accepts(a, available) || a.Name is "fly_to_active_window" or "fly_to_window" &&
+                        !ActionOffer.Accepts(a, available) || ActionCatalog.Lookup(a.Name)!.Requires.HasFlag(Requirement.Titles) &&
                         (seen.Resolve(a) is not { } w || !pet.HasWindow(w.Handle, w.Pid)));
-                    if (reply.Actions.Length > CompanionActions.MaxSteps || denied != null)
+                    bool valid = !reply.ActionsDiscarded && reply.Actions.Length <= CompanionActions.MaxSteps && denied == null &&
+                        ActionOffer.ValidOrder(reply.Actions, pet.Mode) && CompanionMood.Accepts(reply, vibes, Vibes(available), Focused);
+                    if (valid && reply.Vibe == Atmosphere.Work)
+                        valid = director.StartCompanionOffice(now, pet, Random.Shared);
+                    if (!valid)
                     {
                         var id = denied?.Name;
                         director.Reject(id != null && (CompanionCommand.Allowed(id) || id is "push_window" or "tug_cursor") ?
                             id : "unknown", ActionSource.Model, ActionResult.Denied, "动作不可用或超限");
-                        reply = new(reply.Text, []);
+                        reply = new(reply.Text, []) { ActionsDiscarded = true };
                     }
-                    latency = (now - started) * 1000;
+                    TraceTurn("校验", reply.ActionsDiscarded ? "动作丢弃" : reply.Silent ? "静默" : "通过");
+                    if (reply.ActionsDiscarded && reply.Silent)
+                    {
+                        if (user) chat.ShowNotice("这个有点难呀，换个小花样好不好？", gift == null ? "本地提示" : "投喂提示");
+                        Stop();
+                        return;
+                    }
                     chat.Receive(reply.Text, automatic, reviewable);
                     if (!automatic && gift == null && recalls.Length == 0) memory.Commit(s.Capacity, user ? text : null, reply);
                     if (recalls.Length > 0) RecordRecall(recalls);
                     if (gift != null && reply.Silent) Status("投喂完成，模型选择保持安静。");
                     if (automatic && !reply.Silent) outreach.Delivered(now);
-                    Mood.Respond(reply, now, user, Emotion);
-                    if (reply.Actions.Length > 0)
+                    if (!reply.ActionsDiscarded) Mood.Respond(reply, now, user, Emotion);
+                    // A proximity request uses the existing single, permission-checked local destination.
+                    CompanionCommand[] steps = reply.Vibe == Atmosphere.StayNear ? [new("come_near")] : reply.Actions;
+                    if (steps.Length > 0)
                     {
                         automaticActions = automatic;
-                        Actions.Enqueue(reply.Actions, seen, now);
+                        Actions.Enqueue(steps, seen, now);
                     }
                     if (test)
                     {
@@ -474,6 +519,8 @@ internal sealed partial class CompanionSession : IDisposable
             }
             return;
         }
+        if (e is ActionEnded { Id: "companion_office" } deskEnd && deskEnd.Run == director.Owner)
+            Mood.Clear();
         if (hidden) return;
         if (e is Touched touch)
         {
@@ -505,6 +552,7 @@ internal sealed partial class CompanionSession : IDisposable
         now = time;
         input = sample;
         if (input.Escape || input.Blocked) chat.CloseHistory();
+        if (tray.Quiet || !tray.Autonomous || pet.Dragging) EndLocalIntent();
         if (platform.TakeDrop() is { } files && tray.InteractionEnabled) Dropped(files);
         if (Running && (settings.Titles || settings.Vision) && sample.Foreground != lastExternal &&
             platform.IsExternal(sample.Foreground)) lastExternal = sample.Foreground;
@@ -515,7 +563,6 @@ internal sealed partial class CompanionSession : IDisposable
         if (request != null && (!userTurn && Paused || pet.Dragging || PanelOpen)) Manual();
         if (Paused) chat.SilenceAutomatic();
         if (Paused && automaticActions) { Actions.Cancel(pet); automaticActions = false; }
-        if (Trace && now >= nextTrace) { GD.Print("COMPANION " + Diagnostics); nextTrace = now + 3; }
         Pump();
         TickJournal();
         TickQuestion();

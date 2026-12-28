@@ -31,7 +31,7 @@ internal sealed class AnimationGraph
         var available = player.GetAnimationList();
         GD.Print($"AnimationPlayer {player.GetPath()}: {string.Join(", ", available)}");
         clips = new(profile.Clips);
-        foreach (var item in ActionCatalog.All)
+        foreach (var item in ActionCatalog.Clips)
             if (clips.TryGetValue(item.Clip, out var optional) && !player.HasAnimation(optional)) clips.Remove(item.Clip);
         Performances = new(player, rig, profile, joints, yaw);
         RigInspector.BindMotionClips(clips, available);

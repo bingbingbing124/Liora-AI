@@ -34,6 +34,7 @@ public sealed class SpringChain
     readonly bool tail;
     Vector3 lastRoot;
     float lastDt;
+    float unpin;
     bool ready;
     public Vector3[] Points { get; }
     public Vector3 Velocity(int i) => (Points[i] - previous[i]) / MathF.Max(.0001f, lastDt);
@@ -68,7 +69,7 @@ public sealed class SpringChain
         float hang, Vector3 outward, ReadOnlySpan<Capsule> obstacles, Func<float, float> floor, bool reset = false,
         float centerX = 0, float halfWidth = float.PositiveInfinity, int obstaclesPerLink = 0,
         float viewportBottom = float.NegativeInfinity, float viewportTop = float.PositiveInfinity,
-        Vector3 angularVelocity = default, float contactWeight = 1)
+        Vector3 angularVelocity = default, float contactWeight = 1, int pin = -1, Vector3 anchor = default)
     {
         if (!ready || reset || tail && Vector3.DistanceSquared(root, lastRoot) > scale * scale)
         {
@@ -80,6 +81,7 @@ public sealed class SpringChain
                 Points[i] = previous[i] = p;
             }
             ready = true;
+            unpin = 0;
             lastDt = 1f / 120;
         }
         if (dt <= 0) return;
@@ -97,9 +99,17 @@ public sealed class SpringChain
         }
         int count = Math.Max(1, (int)MathF.Ceiling(dt * 120 - 1e-5f));
         float h = dt / count;
+        // Split the two sides of a tail grip. The free tip integrates from
+        // the moving pin instead of getting stretched from the pelvis each frame.
+        bool pinned = tail && (uint)pin < Points.Length;
+        var from = pinned ? Points[pin] : default;
         for (int sub = 1; sub <= count; sub++)
         {
+            // Reintroduce the rest cones gradually when the tail is let go.
+            unpin = pinned ? 1 : MathF.Max(0, unpin - h * 7);
+            float slack = pinned ? 0 : unpin;
             var basePoint = Vector3.Lerp(lastRoot, root, (float)sub / count);
+            var grip = Vector3.Lerp(from, anchor, (float)sub / count);
             var target = basePoint;
             for (int i = 0; i < Points.Length; i++)
             {
@@ -108,6 +118,7 @@ public sealed class SpringChain
                 float drag = tail ? float.Lerp(10, 5, u) : 13;
                 var axis = rest[i];
                 if (tail) axis = Unit(Vector3.Lerp(axis, -Vector3.UnitY, hang * (.12f + .66f * u)), axis);
+                if (pinned && i == pin + 1) target = grip;
                 target += axis * lengths[i];
                 guide[i] = axis;
                 var v = (Points[i] - previous[i]) * (h / lastDt) * MathF.Exp(-drag * h);
@@ -127,24 +138,32 @@ public sealed class SpringChain
             {
                 for (int i = Points.Length - 1; i > 0; i--)
                 {
+                    if (pinned && i == pin + 1) continue;
                     var d = Points[i] - Points[i - 1];
                     var correction = (d - Unit(d, guide[i]) * lengths[i]) * .5f;
                     Points[i] -= correction;
                     Points[i - 1] += correction;
                 }
                 Points[0] = basePoint + Unit(Points[0] - basePoint, guide[0]) * lengths[0];
+                if (pinned) Points[pin] = grip;
             }
             var origin = basePoint;
             var lastDirection = guide[0];
             for (int i = 0; i < Points.Length; i++)
             {
+                if (pinned && i == pin)
+                {
+                    origin = Points[i] = grip;
+                    lastDirection = guide[i];
+                    continue;
+                }
                 float length = lengths[i];
                 var axis = Unit(Points[i] - origin, guide[i]);
                 if (tail)
                 {
                     // Limit extreme folds without imposing the same orientation on every link.
-                    axis = Cone(axis, guide[i], i == 0 ? .7f : 1.45f);
-                    if (i > 0) axis = Cone(axis, lastDirection, 1.04f);
+                    axis = Cone(axis, guide[i], float.Lerp(i == 0 ? .7f : 1.45f, MathF.PI, slack));
+                    if (i > 0) axis = Cone(axis, lastDirection, float.Lerp(1.04f, MathF.PI, slack));
                 }
                 else axis = Cone(axis, guide[i], 1.03f);
                 float level = floor(origin.X + axis.X * length);

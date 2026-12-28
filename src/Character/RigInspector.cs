@@ -24,7 +24,7 @@ public sealed record Clip(string Name, float DurationSeconds, string[] WeightTra
 public sealed record RigDump(string Asset, string? Front, Joint[] Bones, Surface[] Meshes, Clip[] Animations);
 public sealed record ClothSettings(float ThighRadius = .051f, float PelvisRadius = .060f);
 public sealed record RigProfile(string Asset, float YawDegrees, Dictionary<string, string?> Bones,
-    Dictionary<string, string[]> Chains, string? FaceMesh, Dictionary<string, string?> Morphs, Dictionary<string, string> Clips, Dictionary<string, float>? TipLengths = null, float[]? TipAxis = null, ClothSettings? Cloth = null);
+    Dictionary<string, string[]> Chains, string? FaceMesh, Dictionary<string, string?> Morphs, Dictionary<string, string> Clips, Dictionary<string, float>? TipLengths = null, float[]? TipAxis = null, ClothSettings? Cloth = null, float[]? MouthOffset = null);
 public sealed record LioraStyle(bool Enabled = false, string Ink = "off", float DetailBias = .8f, bool ColorGrade = true,
     bool Supersample = true);
 public sealed record AppSettings(int ViewportSize = 420, int CharacterHeight = 270, float Gravity = 1850,
@@ -40,7 +40,7 @@ public static class RigInspector
     static Vector3 Vector(JsonNode? a, Vector3 fallback) => a == null ? fallback : new((float)a[0]!, (float)a[1]!, (float)a[2]!);
 
     // glTF column-major matrices become row-vector matrices in System.Numerics.
-    static Matrix4x4 Local(JsonNode n)
+    internal static Matrix4x4 Local(JsonNode n)
     {
         var m = Floats(n["matrix"]);
         if (m.Length == 16) return new(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);

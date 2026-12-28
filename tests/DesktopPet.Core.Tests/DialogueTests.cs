@@ -255,7 +255,16 @@ public class DialogueTests
     [InlineData("好[FEEL:999]")]
     [InlineData("好[VIBE:Play][VIBE:Sleepy]")]
     [InlineData("好[ACT:wave][ACT:wave][ACT:wave][ACT:wave][ACT:wave]")]
-    [InlineData("好[ACT:arbitrary]")]
+    [InlineData("好[ACT:arbitrary:1]")]
+    [InlineData("好[ACT:fly_to_window]")]
+    [InlineData("好[ACT:jump][ACT:wave")]
+    [InlineData("好[ACT:jump]后续正文")]
+    [InlineData("好[ACT:jump[ACT:wave]]")]
+    [InlineData("好[ACT:fly_to_window:[ACT:wave]][ACT:jump]")]
+    [InlineData("好[ACT:jump<think>隐藏]</think>呀")]
+    [InlineData("好</think>[ACT:jump]")]
+    [InlineData("<think>漏出</reasoning>好[ACT:jump]")]
+    [InlineData("好[ACT:jump][ACT:wave][ACT:sit][ACT:wave][ACT:wave]")]
     [InlineData("好<think>")]
     [InlineData("{\"text\":\"test\"}")]
     public async Task InvalidProtocolsHaveNoPartialCallbacks(string value)
@@ -263,6 +272,90 @@ public class DialogueTests
         string body = "data: " + JsonSerializer.Serialize(new { choices = new[] { new { delta = new { content = value } } } }) +
             "\n\ndata: [DONE]\n\n";
         using var client = new OpenAiClient(new Transport(body));
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            client.Complete(Ready, Seen, [], "问", null, _ => Assert.Fail("leaked"), default));
+    }
+
+    [Fact]
+    public void RedactedWindowActionsStayOutOfPrompt()
+    {
+        var seen = Seen with { Offered = ["fly_to_window", "fly_to_active_window", "wave", "tug_cursor", "invented"] };
+        foreach (string prompt in new[] { seen.Prompt(Ready), (seen with { Private = true }).Prompt(Ready with { Titles = true }) })
+        {
+            Assert.Contains("[ACT:wave]", prompt);
+            Assert.DoesNotContain("fly_to_", prompt);
+            Assert.DoesNotContain("tug_cursor", prompt);
+            Assert.DoesNotContain("invented", prompt);
+        }
+    }
+
+    [Fact]
+    public void UnknownTagDiscardsWholeGroupAtEverySplit()
+    {
+        const string text = "<think>隐藏</think>还不会呢。[FEEL:Joy][ACT:wave][ACT:jump_high][ACT:sit][VIBE:Play]";
+        for (int i = 0; i <= text.Length; i++)
+        {
+            var f = new ReplyFilter();
+            f.Feed(text[..i]);
+            f.Feed(text[i..]);
+            var reply = f.FinishValidated();
+            Assert.Equal("还不会呢。", reply.Text);
+            Assert.True(reply.ActionsDiscarded);
+            Assert.Empty(reply.Actions);
+            Assert.Equal(ResponseCue.None, reply.Cue);
+            Assert.Equal(Atmosphere.None, reply.Vibe);
+        }
+    }
+
+    [Theory]
+    [InlineData("跳一下", "还不会跳呢。", "还不会跳呢。", false)]
+    [InlineData("跳一下", "还不会呢。[ACT:jump]", "还不会呢。", true)]
+    [InlineData("跳一下", "[ACT:jump]", "", true)]
+    [InlineData("飞一下", "得有地方落脚呀。", "得有地方落脚呀。", false)]
+    [InlineData("飞一下", "不能原地飞。[ACT:fly]", "不能原地飞。", true)]
+    [InlineData("飞一下", "[ACT:fly]", "", true)]
+    [InlineData("去右下角坐好", "这就去。[ACT:lower_right][ACT:sit]", "这就去。", false)]
+    public async Task ManualTurnReachesTransportBeforeReplyValidation(string input, string output, string expected, bool denied)
+    {
+        var body = JsonSerializer.Serialize(new { choices = new[] { new { message = new { content = output } } } });
+        var transport = new Transport(body);
+        using var client = new OpenAiClient(transport);
+        var callbacks = new List<string>();
+        var reply = await client.Complete(Ready, Seen with { Offered = ["lower_right", "sit"] },
+            [], input, null, callbacks.Add, default);
+        using var sent = JsonDocument.Parse(Assert.Single(transport.Bodies));
+        var messages = sent.RootElement.GetProperty("messages");
+        Assert.Equal(input, messages[1].GetProperty("content").GetString());
+        var prompt = messages[0].GetProperty("content").GetString()!;
+        Assert.Contains("人设自然回应", prompt);
+        Assert.Contains("做不到", prompt);
+        Assert.Contains("[ACT:sit] 在落脚处坐下", prompt);
+        Assert.DoesNotContain("[ACT:fly", prompt);
+        Assert.Equal(expected, reply.Text);
+        Assert.Equal(denied, reply.ActionsDiscarded);
+        Assert.Equal(expected.Length == 0 ? [] : new[] { expected }, callbacks);
+        if (input == "去右下角坐好") Assert.Equal(new[] { "lower_right", "sit" }, reply.Actions.Select(a => a.Name));
+        else Assert.Empty(reply.Actions);
+    }
+
+    [Theory]
+    [InlineData("好呀。密码：123456[ACT:fly]")]
+    [InlineData("好呀。dummy-local-key[ACT:jump]")]
+    public async Task CheckSensitiveBodyBeforeShorteningOrCallbacks(string output)
+    {
+        var body = JsonSerializer.Serialize(new { choices = new[] { new { message = new { content = output } } } });
+        using var client = new OpenAiClient(new Transport(body));
+        await Assert.ThrowsAsync<PrivateContentException>(() =>
+            client.Complete(Ready with { Short = true, Limit = 2 }, Seen, [], "问", null, _ => Assert.Fail("leaked"), default));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("data: {\"choices\":[{\"finish_reason\":\"length\"}]}")]
+    public async Task UnknownTagDoesNotRescueUnfinishedStream(string end)
+    {
+        using var client = new OpenAiClient(new Transport(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"好[ACT:jump]\"}}]}\n" + end));
         await Assert.ThrowsAsync<InvalidDataException>(() =>
             client.Complete(Ready, Seen, [], "问", null, _ => Assert.Fail("leaked"), default));
     }
@@ -284,6 +377,47 @@ public class DialogueTests
         var tooLong = new ReplyFilter(30);
         tooLong.Feed(new string('a', 4097));
         Assert.Throws<InvalidDataException>(() => tooLong.FinishValidated());
+    }
+
+    [Fact]
+    public async Task HundredReversedReplyPairsOnlyAdmitTheLatestAuthorizedTurn()
+    {
+        using var transport = new ReversedReplies();
+        using var client = new OpenAiClient(transport);
+        var gate = new TurnGate();
+        for (int i = 0; i < 100; i++)
+        {
+            var first = gate.Begin(All, false);
+            var pending = client.Complete(Ready, Seen, [], "之前", null, _ => { }, default);
+            var latest = gate.Begin(All, false);
+            var reply = await client.Complete(Ready, Seen, [], "现在", null, _ => { }, default);
+            Assert.False(reply.Silent);
+            Assert.True(gate.Current(latest, All, true, false, false));
+            Assert.False(pending.IsCompleted);
+            if (i % 2 == 0) gate.Revoke();
+            transport.FinishFirst();
+            Assert.False((await pending).Silent);
+            Assert.False(gate.Current(first, All, true, false, false));
+            Assert.Equal(i % 2 != 0, gate.Current(latest, All, true, false, false));
+        }
+        Assert.Equal(200, transport.Sent);
+    }
+
+    sealed class ReversedReplies : HttpMessageHandler
+    {
+        public int Sent { get; private set; }
+        TaskCompletionSource<HttpResponseMessage>? pending;
+        static HttpResponseMessage Reply() => new(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"choices":[{"message":{"content":"好呀"}}]}""")
+        };
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (++Sent % 2 == 0) return Task.FromResult(Reply());
+            pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            return pending.Task.WaitAsync(token);
+        }
+        public void FinishFirst() => pending!.SetResult(Reply());
     }
 
     [Fact]
@@ -332,6 +466,8 @@ public class DialogueTests
     }
 
     [Theory]
+    [InlineData(Atmosphere.SelfPlay)]
+    [InlineData(Atmosphere.StayNear)]
     [InlineData(Atmosphere.Play)]
     [InlineData(Atmosphere.Relax)]
     [InlineData(Atmosphere.Focus)]

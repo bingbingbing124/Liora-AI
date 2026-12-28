@@ -95,8 +95,13 @@ public sealed partial class CharacterAnimator
         float flutter = MathF.Sin(time * 10.2f);
         float falling = MathF.Max(0, vertical);
         float floatAtApex = 1 - MathF.Abs(vertical);
-        pose.Add("hips", .07f * drag, 0, -motion.Pelvis * w * free);
-        pose.Add("spine", .55f * pitch, 0, (motion.Pelvis * free - motion.Chest) * w + drift * .55f);
+        // An inverted load travels up from the pelvis. The usual chest-first
+        // cascade would double-drive the spine and oppose the hanging leg IK.
+        float inverse = Modesty(body);
+        float pelvis = float.Lerp(motion.Pelvis, .16f * body.TorsoLag, inverse);
+        float spine = float.Lerp(motion.Pelvis * free - motion.Chest, -.55f * body.TorsoLag, inverse);
+        pose.Add("hips", .07f * drag, 0, -pelvis * w * free);
+        pose.Add("spine", .55f * pitch, 0, spine * w + drift * .55f);
         pose.Add("chest", .45f * pitch - .1f * drag, .08f * flutter * air, drift * .45f);
         pose.Add("neck", .16f * vertical * air, 0, -drift * .32f);
         pose.Add("head", (.19f * falling - .07f * floatAtApex) * air + .07f * drag, .28f * drift, .07f * flutter * drag);
@@ -182,8 +187,9 @@ public sealed partial class CharacterAnimator
         float w = Modesty(body);
         if (w <= 0) return;
         pose.Add("spine", .35f * w);
-        pose.Add("chest", .28f * w);
-        pose.Add("neck", -.10f * w);
+        pose.Add("chest", .28f * w, 0, -.29f * body.TorsoLag * w);
+        pose.Add("neck", -.10f * w, 0, -.6f * body.HeadLag * w);
+        pose.Add("head", 0, 0, -.4f * body.HeadLag * w);
         // Hung by the tail: crane round to glare back up at whoever holds it.
         if (body.Grip.Part == GrabPart.Tail)
         {

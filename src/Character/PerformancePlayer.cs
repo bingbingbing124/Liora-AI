@@ -21,10 +21,37 @@ internal sealed class PerformancePlayer
     public PerformancePlayer(AnimationPlayer player, Skeleton3D rig, RigProfile profile,
         Dictionary<string, int> joints, float yaw)
     {
-        foreach (var spec in ActionCatalog.All)
+        foreach (var spec in ActionCatalog.Clips)
         {
             try
             {
+                if (spec.Daily is { } motion)
+                {
+                    var clip = new Animation { Length = motion.Seconds };
+                    List<Rotation> bindings = [];
+                    if (motion.Tracks != null)
+                    {
+                        using var file = FileAccess.Open($"res://config/gestures/{spec.Id}.json", FileAccess.ModeFlags.Read);
+                        if (file == null || file.GetLength() > 32768) continue;
+                        var tracks = JsonSerializer.Deserialize<Dictionary<string, float[][]>>(file.GetAsText());
+                        motion.Validate(tracks);
+                        foreach (string role in motion.Tracks)
+                        {
+                            if (!joints.TryGetValue(role, out int id)) throw new InvalidDataException();
+                            int track = clip.AddTrack(Animation.TrackType.Rotation3D);
+                            var keys = tracks![role];
+                            for (int i = 0; i < keys.Length; i++)
+                            {
+                                var v = keys[i];
+                                clip.RotationTrackInsertKey(track, motion.Seconds * i / (keys.Length - 1),
+                                    new Quaternion(v[0], v[1], v[2], v[3]).Normalized());
+                            }
+                            bindings.Add(new(track, id));
+                        }
+                    }
+                    clips[spec.Id] = (clip, bindings.ToArray());
+                    continue;
+                }
                 if (spec.Region == PoseRegion.Neck)
                 {
                     if (!FileAccess.FileExists(BowPath)) continue;
@@ -91,7 +118,9 @@ internal sealed class PerformancePlayer
         foreach (var (track, bone) in mask)
         {
             var q = clip.RotationTrackInterpolate(track, sample.Position).Normalized();
-            rig.SetBonePoseRotation(bone, rig.GetBonePoseRotation(bone).Normalized().Slerp(q, sample.Weight));
+            var basis = rig.GetBonePoseRotation(bone).Normalized();
+            if (sample.Clip.Daily != null) q = (basis * q).Normalized();
+            rig.SetBonePoseRotation(bone, basis.Slerp(q, sample.Weight));
         }
     }
 }

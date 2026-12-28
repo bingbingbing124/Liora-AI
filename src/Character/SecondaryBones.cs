@@ -114,7 +114,7 @@ internal sealed partial class SecondaryBones
         started = false;
     }
     public void Solve(float dt, Vector3 origin, PetMotion frame, float run, bool seated, float seatOffset, float sprint, float heading,
-        float delight, float wary)
+        float delight, float wary, float desk = 0)
     {
         if (hips < 0 || chains.Count == 0) return;
         body = frame;
@@ -209,6 +209,8 @@ internal sealed partial class SecondaryBones
                     // Neither the authored side curl nor the animated tail
                     // rotations are part of the neutral target.
                     direction = brain.Direction(u, relaxed, hang, delight, wary);
+                    // The side view also projects the rearward length onto screen X.
+                    direction.X *= 1 - .65f * desk;
                     if (body.TailCurl > 0 && seated && !body.Dragging)
                     {
                         // Curl around the outside of the right hip, through the existing spring.
@@ -258,39 +260,53 @@ internal sealed partial class SecondaryBones
             float allowance = !tail && !front ? .092f * rollMargin : 0;
             if (allowance > 0) force -= forward * (allowance * 17);
             var acceleration = force * size - (tail ? V.Zero : skirt.Acceleration);
+            int held = tail && body.Grip.Part == GrabPart.Tail ? body.Grip.Link : -1;
+            float pad = body.ViewportHalf - size * .09f;
+            V targetPoint = default;
+            float reach = 0;
+            if ((uint)held < chain.Bones.Length)
+            {
+                targetPoint = new V(Math.Clamp(body.GripTarget.X, center.X - pad, center.X + pad),
+                    Math.Clamp(-body.GripTarget.Y, center.Y - pad, center.Y + pad), root.Z);
+                for (int i = 0; i <= held; i++) reach += chain.Lengths[i];
+                targetPoint.Z -= MathF.Sqrt(MathF.Max(0, reach * reach * (held == 0 ? 1 : .81f) - V.DistanceSquared(root, targetPoint)));
+            }
             chain.Solver.Step(dt, root, chain.Guide, acceleration, size, tail ? hang : 0, outward,
                 chain.Contacts, tail ? tailFloor : clothFloor, reset, center.X,
                 body.ViewportHalf - size * (.082f + allowance), tail ? 0 : limbs.Length,
                 center.Y - body.ViewportHalf + size * (tail ? .07f : .055f + allowance), center.Y + body.ViewportHalf - size * (.08f + allowance),
-                skirt.AngularVelocity * (1 - drape), 1 - drape);
-            if (tail && body.Grip.Part == GrabPart.Tail)
+                skirt.AngularVelocity * (1 - drape), 1 - drape, held, targetPoint);
+            if ((uint)held < chain.Bones.Length)
             {
-                int held = body.Grip.Link;
-                if ((uint)held < chain.Bones.Length)
+                Span<V> points = chain.Guide;
+                chain.Solver.Points.CopyTo(points);
+                // Guide the taut section through depth, bowing behind the legs.
+                // The reversing load bends the two ends in opposite directions.
+                float tension = MotionDynamics.Smooth(body.Inversion);
+                float along = 0;
+                var across = new V(MathF.Cos(body.Swing), -MathF.Sin(body.Swing), 0);
+                for (int i = 0; i < held; i++)
                 {
-                    Span<V> points = chain.Guide;
-                    chain.Solver.Points.CopyTo(points);
-                    var mouse = body.GripTarget;
-                    float reach = 0;
-                    for (int i = 0; i <= held; i++) reach += chain.Lengths[i];
-                    var target = new V(mouse.X, -mouse.Y, root.Z);
-                    float pad = body.ViewportHalf - size * .09f;
-                    target.X = Math.Clamp(target.X, center.X - pad, center.X + pad);
-                    target.Y = Math.Clamp(target.Y, center.Y - pad, center.Y + pad);
-                    target.Z -= MathF.Sqrt(MathF.Max(0, reach * reach * .76f - V.DistanceSquared(root, target)));
-                    TwoBone.PullTail(root, points, chain.Lengths, held, target);
-                    var prev = root;
-                    for (int i = 0; i < points.Length; i++)
-                    {
-                        var p = points[i];
-                        p.X = Math.Clamp(p.X, center.X - pad, center.X + pad);
-                        p.Y = Math.Clamp(p.Y, center.Y - pad, center.Y + pad);
-                        float dx = p.X - prev.X, dy = p.Y - prev.Y;
-                        float dz = MathF.Sqrt(MathF.Max(0, chain.Lengths[i] * chain.Lengths[i] - dx * dx - dy * dy));
-                        p.Z = prev.Z + MathF.CopySign(dz, p.Z - prev.Z);
-                        chain.Solver.Correct(i, p);
-                        prev = p;
-                    }
+                    along += chain.Lengths[i];
+                    float u = along / reach;
+                    float arc = MathF.Sin(MathF.PI * u);
+                    float wave = MathF.Sin(MathF.Tau * u) * body.TorsoLag;
+                    var guide = V.Lerp(root, targetPoint, u) + reach *
+                        (across * (.16f * arc + .21f * wave) - V.UnitZ * (.065f * arc));
+                    points[i] = V.Lerp(points[i], guide, tension);
+                }
+                TwoBone.PullTail(root, points, chain.Lengths, held, targetPoint);
+                var prev = root;
+                for (int i = 0; i < points.Length; i++)
+                {
+                    var p = points[i];
+                    p.X = Math.Clamp(p.X, center.X - pad, center.X + pad);
+                    p.Y = Math.Clamp(p.Y, center.Y - pad, center.Y + pad);
+                    float dx = p.X - prev.X, dy = p.Y - prev.Y;
+                    float dz = MathF.Sqrt(MathF.Max(0, chain.Lengths[i] * chain.Lengths[i] - dx * dx - dy * dy));
+                    p.Z = prev.Z + MathF.CopySign(dz, p.Z - prev.Z);
+                    chain.Solver.Correct(i, p);
+                    prev = p;
                 }
             }
             var previous = root;
@@ -338,7 +354,7 @@ internal sealed partial class SecondaryBones
                             if (gathered.LengthSquared() > 1e-6f) desired = V.Normalize(V.Lerp(desired, V.Normalize(gathered), .85f * guard));
                             // This runs after the solver's viewport bounds: keep the
                             // straightened hem inside the host window as well.
-                            float floor = center.Y - body.ViewportHalf + size * .06f;
+                            float floor = center.Y - body.ViewportHalf + size * .085f;
                             float lowest = (floor - previous.Y) / chain.Lengths[i];
                             if (desired.Y < lowest && lowest > -1)
                             {

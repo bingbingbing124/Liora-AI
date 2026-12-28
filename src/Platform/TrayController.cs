@@ -1,11 +1,10 @@
 using System;
+using System.Linq;
 using Godot;
 using DesktopPet.Core;
 using DesktopPet.Behavior;
 
 namespace DesktopPet.Platform;
-
-public enum DesktopAction { Window, Taskbar, Chase, Peek, Latch, Tug, Push, Nap, Tilt, LookDown }
 
 public partial class TrayController : StatusIndicator
 {
@@ -24,7 +23,8 @@ public partial class TrayController : StatusIndicator
     readonly PopupMenu tests = new() { PreferNativeMenu = true };
     readonly PopupMenu resistance = new() { PreferNativeMenu = true };
     const int ActionsMenu = 60, BehaviorMenu = 61, CompanionMenu = 62, SystemMenu = 63;
-    static readonly string[] Travels = ["站立", "散步", "小步慢跑", "坐下", "快跑冲刺"];
+    static readonly string[] Travels = ActionCatalog.Entries.Where(x => x.Mode != null && x.Allows(ActionSource.Tray))
+        .OrderBy(x => x.Mode).Select(x => x.Label).ToArray();
     int selected = 0;
     public bool Hidden { get; private set; }
     public bool InteractionEnabled { get; private set; } = true;
@@ -34,6 +34,8 @@ public partial class TrayController : StatusIndicator
     public bool MischiefEnabled { get; private set; }
     public bool Autonomous { get; private set; }
     public bool Quiet { get; private set; }
+    public event Action<DeskTheme?>? DeskRequested;
+    public void ShowDesk(bool busy) => actions.SetItemDisabled(actions.GetItemIndex(74), !busy);
     public event Action? Changed;
     public event Action? SettingsRequested, ChatRequested, VolumeRequested, MuteRequested;
     public event Action? CancelRequested;
@@ -53,7 +55,8 @@ public partial class TrayController : StatusIndicator
         Label(behavior, 34, "拔河阻力 · " + resistance.GetItemText((int)strength));
     }
     public void Setup(IDesktopPlatformBridge platform, Action recall, Action<Travel> choose,
-        Action<DesktopAction> act, Action<Core.Performance?> preview, Action<float> scale, PetState state)
+        Action<DesktopAction> act, Action<Core.Performance?> preview, Func<Core.Performance, bool> canPreview,
+        Func<Core.Performance, bool> hasAsset, Action<float> scale, PetState state)
     {
         var image = Image.CreateEmpty(32, 32, false, Image.Format.Rgba8);
         image.Fill(Colors.Transparent);
@@ -82,28 +85,57 @@ public partial class TrayController : StatusIndicator
         Check(actions, 11, true);
         Label(popup, ActionsMenu, "动作 · " + Travels[0]);
         actions.AddSeparator();
-        actions.AddItem("前往指针下的窗口（2 秒后）", 20);
-        actions.AddItem("回到任务栏（跳跃或飞行）", 21);
-        actions.AddItem("追到指针 / 起跳飞扑（2 秒后）", 22);
-        actions.AddItem("躲到边框后探头 / 起身", 23);
+        string MenuLabel(DesktopAction command)
+        {
+            var item = ActionCatalog.TrayItem(command);
+            return item.Label + (command switch
+            {
+                DesktopAction.Peek => " / " + ActionCatalog.TrayItem(command, true).Label,
+                DesktopAction.Taskbar => "",
+                DesktopAction.Tug => "（真实强阻力，2 秒后）",
+                _ => "（2 秒后）"
+            });
+        }
+        for (int i = 0; i < (int)DesktopAction.Latch; i++)
+            actions.AddItem(MenuLabel((DesktopAction)i), 20 + i);
+        actions.AddSeparator();
+        foreach (var theme in Enum.GetValues<DeskTheme>())
+            actions.AddItem(ActionCatalog.Lookup(DeskSession.Id(theme))!.Label, 71 + (int)theme);
+        actions.AddItem("收工 · 收起桌椅", 74);
+        ShowDesk(false);
         actions.AddSeparator();
         actions.AddSubmenuNodeItem("动作预览", previews, 35);
-        for (int i = 0; i < ActionCatalog.All.Count; i++) previews.AddItem(ActionCatalog.All[i].Label, i);
+        var clips = ActionCatalog.Clips.Where(x => x.Allows(ActionSource.Tray)).ToArray();
+        foreach (var group in clips.GroupBy(c => c.Prop?.Group))
+        {
+            var menu = group.Key == null ? previews : new PopupMenu { PreferNativeMenu = true };
+            if (menu != previews) previews.AddSubmenuNodeItem(group.Key!, menu);
+            var items = group.ToArray();
+            foreach (var clip in items)
+            {
+                string name = clip.Daily == null ? clip.Label : $"{clip.Label}  ·  {clip.Parts}";
+                if (clip.Prop != null && !hasAsset(clip)) name += "（道具不可用）";
+                menu.AddItem(name, Array.IndexOf(clips, clip));
+            }
+            menu.AboutToPopup += () =>
+            {
+                for (int i = 0; i < items.Length; i++) menu.SetItemDisabled(i, Hidden || !canPreview(items[i]));
+            };
+            menu.IdPressed += id =>
+            {
+                if (id == 99) preview(null);
+                else if (id >= 0 && id < clips.Length) preview(clips[(int)id]);
+            };
+        }
         previews.AddSeparator();
         previews.AddItem("停止表演", 99);
-        previews.IdPressed += id =>
-        {
-            if (id == 99) preview(null);
-            else if (id >= 0 && id < ActionCatalog.All.Count) preview(ActionCatalog.All[(int)id]);
-        };
         actions.AddSubmenuNodeItem("快捷测试（2 秒后）", tests, 33);
-        tests.AddItem("测试：抓鼠标荡秋千（2 秒后）", 4);
-        tests.AddItem("测试：拔河拽慢鼠标（真实强阻力，2 秒后）", 5);
-        tests.AddItem("测试：推动附近窗口（2 秒后）", 6);
-        tests.AddSeparator();
-        tests.AddItem("测试：打瞌睡与卧倒（2 秒后）", 7);
-        tests.AddItem("测试：好奇歪头（2 秒后）", 8);
-        tests.AddItem("测试：边缘探崖（2 秒后）", 9);
+        foreach (var command in Enum.GetValues<DesktopAction>())
+        {
+            if (command < DesktopAction.Latch) continue;
+            if (command == DesktopAction.Nap) tests.AddSeparator();
+            tests.AddItem("测试：" + MenuLabel(command), (int)command);
+        }
         tests.IdPressed += id => act((DesktopAction)id);
 
         // 角色大小
@@ -174,9 +206,10 @@ public partial class TrayController : StatusIndicator
         void SyncTests()
         {
             bool play = MischiefEnabled && !Hidden;
-            tests.SetItemDisabled(tests.GetItemIndex(4), !play || !InteractionEnabled);
-            tests.SetItemDisabled(tests.GetItemIndex(5), !play || !InteractionEnabled);
-            tests.SetItemDisabled(tests.GetItemIndex(6), !play || !WindowsEnabled);
+            foreach (var item in ActionCatalog.Entries)
+                if (item.Menu is { } menu && menu >= DesktopAction.Latch)
+                    tests.SetItemDisabled(tests.GetItemIndex((int)menu), Hidden ||
+                        !item.Permitted(new(WindowsEnabled, InteractionEnabled, MischiefEnabled)));
             behavior.SetItemDisabled(behavior.GetItemIndex(34), !play || !InteractionEnabled);
             if (!play || !InteractionEnabled) platform.StopTug();
         }
@@ -216,6 +249,8 @@ public partial class TrayController : StatusIndicator
                     break;
                 case >= 11 and <= 15: SelectTravel((int)id - 11); break;
                 case >= 20 and <= 23: act((DesktopAction)(id - 20)); break;
+                case >= 71 and <= 73: DeskRequested?.Invoke((DeskTheme)(id - 71)); return;
+                case 74: DeskRequested?.Invoke(null); return;
                 case 30:
                     Autonomous = !Autonomous;
                     Check(behavior, 30, Autonomous);

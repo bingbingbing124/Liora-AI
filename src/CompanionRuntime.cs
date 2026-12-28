@@ -3,6 +3,7 @@ using System.Linq;
 using DesktopPet.Behavior;
 using DesktopPet.Core;
 using DesktopPet.Core.Events;
+using DesktopPet.Core.Ai;
 using DesktopPet.Character;
 using DesktopPet.Platform;
 using DesktopPet.World;
@@ -15,6 +16,8 @@ public partial class Main
 {
     PetState state = new();
     UtilityBrain brain = null!;
+    bool dailyProbe;
+    DailyActivity dailyActivity = null!;
     readonly DynamicFrameScheduler scheduler = new();
     readonly CompanionEventBus events = new();
     public ICompanionEventBus Events => events;
@@ -53,13 +56,14 @@ public partial class Main
     void PreferencesChanged()
     {
         brain.Mode = tray!.Personality;
+        if (!tray.InteractionEnabled) attention.Clear();
         if (tray.Quiet) SilenceAutonomy();
         if (!tray.WindowsEnabled && director.Story?.NeedsWindow == true) director.Interrupt("窗口互动已关闭");
         if (!tray.Autonomous && state.Autonomous)
         {
             if (director.Current?.Source == ActionSource.Autonomous) director.Interrupt("关闭自主");
             if (automaticPlay) CancelPlay();
-            if (autoPeekUntil != 0 || !body.Navigating && body.Habit == Habit.None) body.Choose(Travel.Stand);
+            if (director.Desk == null && (autoPeekUntil != 0 || !body.Navigating && body.Habit == Habit.None)) body.Choose(Travel.Stand);
             autoPeekUntil = 0;
         }
         bool off = !tray.MischiefEnabled || tray.Hidden;
@@ -277,7 +281,10 @@ public partial class Main
             previousSample = cursor;
             bool available = !Quiet && ai?.Focused != true && director.Current == null && ai?.Actions.Locked(now) != true && ai?.UserBusy != true &&
                 tray.Autonomous && now >= manualUntil && pendingAction == null && !touch.Pressed &&
-                !input.Button && !input.Escape && body.CanResize && body.Habit == Habit.None && !animation.Active;
+                !input.Button && !input.Escape && body.CanResize && body.Habit == Habit.None && !animation.Active &&
+                animation.Expression is not { Tracking: true };
+            var vibe = ai?.Mood.Active(now, Quiet) ?? Atmosphere.None;
+            bool stay = vibe is Atmosphere.SelfPlay or Atmosphere.StayNear or Atmosphere.Relax;
             bool near = fromHead.Length() < body.HalfHeight * 1.03f;
             bool mischief = available && !runtimeProbe && !input.Cancel && tray.MischiefEnabled;
             bool visit = available && tray.WindowsEnabled && body.VisitTarget(focused, false) != null;
@@ -285,11 +292,20 @@ public partial class Main
             if (ai?.Running == true) weights = ai.Mood.Bias(weights, now, Quiet);
             // Do not retune a pendulum midway through the user's gesture.
             if (!body.Dragging) body.GrabResistance = weights.Mischief;
-            var action = brain.Tick(new(input.Idle, speed, near, available, body.Moving, body.DeepSleep,
+            var action = brain.Tick(new(input.Idle, speed, near, available && !stay, body.Moving, body.DeepSleep,
                 body.NearEdge, body.Elevated, visit, visit && body.VisitTarget(focused, true) != null,
                 tray.WindowsEnabled,
                 mischief && tray.WindowsEnabled, mischief && tray.InteractionEnabled && body.HasCursorRoom(cursor, Intent.Latch),
                 now < focusUntil), weights, ai?.Mood.Active(now, Quiet) == Core.Ai.Atmosphere.Sleepy ? 1 : emotion.Night, emotion.Current.Reserved);
+            if (available && stay && (body.Mode is not (Travel.Sit or Travel.Stand) ||
+                vibe == Atmosphere.Relax && body.Mode == Travel.Stand))
+            {
+                director.Start("sit", ActionSource.Autonomous, now, body, () => { body.Choose(Travel.Sit); return true; });
+                continue;
+            }
+            var daily = dailyActivity.Choose(now, available && action == Intent.None && !input.Cancel &&
+                (!runtimeProbe || dailyProbe || stay) && ai?.Speaking != true, body, director, emotion.Current, brain.Energy, vibe);
+            if (daily != null) director.Start(daily.Id, ActionSource.Autonomous, now, body);
             if (action == Intent.None) continue;
             if (!runtimeProbe && TryStory(action, now, cursor)) continue;
             if (action == Intent.Stand && near && !emotion.Current.Reserved && body.Mode == Travel.Stand && !input.Cancel &&
@@ -330,8 +346,9 @@ public partial class Main
     }
     void ScheduleFrame(double now)
     {
-        bool active = ai?.Animating == true || director.Story != null || body.Moving || body.Busy || body.Recovery > 0 || body.Surprised || animation.Active ||
-            body.Habit != Habit.None && !body.DeepSleep || touch.Pressed || pendingAction.HasValue || scale.Due(now);
+        bool active = ai?.Animating == true || director.Story != null || director.Desk != null || body.Moving || body.Busy || body.Recovery > 0 || body.Surprised || animation.Active ||
+            body.Habit != Habit.None && !body.DeepSleep || touch.Pressed || pendingAction.HasValue || scale.Due(now) ||
+            animation.Expression is { Attention: AttentionKind.Passing };
         int fps = scheduler.Evaluate(now, false, active, body.DeepSleep, tray!.Performance);
         if (Engine.MaxFps != fps) Engine.MaxFps = fps;
         var pose = (animation.State, animation.Physics);

@@ -36,7 +36,7 @@ public partial class Main
         if (ai == null) return;
         try
         {
-            ai.Quiet = Quiet;
+            ai.Reading = focusBuffer.Reading;
             ai.Cursor = cursor;
             ai.Emotion = emotion;
             ai.Energy = brain.Energy;
@@ -49,7 +49,7 @@ public partial class Main
             if (!ai.Running || touch.Pressed || pendingAction.HasValue) return;
             ai.Actions.Tick(now, body, input, tray!.WindowsEnabled, tray.InteractionEnabled, cursor,
                 desktopCenter.Y - animation.Head.Y, intent => Perform(intent, cursor, true, aiRequest: true), animation.HappyTail,
-                Quiet || ai.Focused);
+                tray.Quiet, tray.MischiefEnabled, ai.Focused, ai.Speaking, focusBuffer.Reading);
         }
         catch (Exception e) { DisableCompanion(e); }
     }

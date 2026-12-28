@@ -6,6 +6,8 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="src/**/*.cs" Exclude="src/**/obj/**;src/**/bin/**" />
+    <Compile Include="src/**/*.cs" Exclude="src/**/obj/**;src/**/bin/**;src/MotionPreview.cs" />
+    <Compile Include="src/MotionPreview.cs" Condition="'$(Configuration)' == 'Debug'" />
+    <Compile Include="scripts/motion_lab/Library/*.cs" Condition="'$(Configuration)' == 'Debug'" />
   </ItemGroup>
 </Project>

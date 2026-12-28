@@ -7,6 +7,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Behavior/**/*.cs" />
+    <Compile Include="../../scripts/motion_lab/Library/*.cs;../../scripts/motion_lab/Fixtures.cs;../../src/Character/SourceRoles.cs" />
     <Compile Include="../../src/Platform/Windows/MonitorJpeg.cs;../../src/Platform/Windows/WindowsSecrets.cs" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
     <PackageReference Include="xunit" Version="2.9.3" />
